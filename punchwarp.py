@@ -2,9 +2,11 @@
 from contextlib import closing, contextmanager
 import ctypes as ct
 from ctypes import wintypes as wt
+import json
 import math
 import os
 from pathlib import Path
+import re
 import sqlite3
 import struct
 from typing import NamedTuple
@@ -19,6 +21,49 @@ GENERAL_ROUTE = 1
 PUNCHWARP = "punchwarp"
 COVERSLIDE = "coverslide"
 DESTINATION_TYPES = (PUNCHWARP, COVERSLIDE)
+BUNDLED_PRESETS = Path(__file__).with_name("route-presets.json")
+
+
+class Locations(NamedTuple):
+    setup: str
+    destination: str
+
+    @classmethod
+    def from_fields(cls, setup, destination):
+        setup, destination = setup.strip(), destination.strip()
+        if not setup and not destination:
+            raise ValueError("Enter a setup location or a destination.")
+        return cls(setup, destination)
+
+    @property
+    def label(self):
+        if self.setup and self.destination and self.setup != self.destination:
+            return f"{self.setup} → {self.destination}"
+        return self.setup or self.destination
+
+    @property
+    def key(self):
+        # Either field alone identifies the same place for duplicate checks.
+        place = (self.setup or self.destination).casefold()
+        pair = (self.setup.casefold() or place, self.destination.casefold() or place)
+        # Keep ordinary single-place keys readable. A JSON array occupies a
+        # separate namespace and handles punctuation inside either field.
+        if pair[0] == pair[1] and not pair[0].startswith("["):
+            return pair[0]
+        return json.dumps(pair, ensure_ascii=False)
+
+
+def locations(value):
+    if isinstance(value, Locations):
+        return Locations.from_fields(*value)
+    parts = re.split(r"\s*→\s*|\s+->\s+", value, maxsplit=1)
+    if len(parts) == 2:
+        return Locations.from_fields(*parts)
+    match = re.fullmatch(r"(.+)\s+\(([^()]+)\)", value.strip())
+    if match and not re.fullmatch(r"copy(?: \d+)?", match[2], re.IGNORECASE):
+        return Locations.from_fields(match[1], match[2])
+    return Locations.from_fields("", value)
+
 
 class CoverLayout(NamedTuple):
     player_pointer_rva: int
@@ -34,7 +79,7 @@ class GameBuild(NamedTuple):
 
 # The PE timestamp and image size identify the layout of Fallout4.exe.
 BUILDS = {
-    (0x563B8BA7, 0x07E72000): GameBuild("1.1.30.0", 0x07054608),
+    (0x563B8BA7, 0x07E72000): GameBuild("1.1.30.0", 0x07054608, CoverLayout(0x06F1BC80, 0x038A80C8, 0x630)),
     (0x57A0FCD7, 0x06C52000): GameBuild("1.7.9.0", 0x0597BCF8, CoverLayout(0x0587C0A8, 0x02C4D608, 0x698)),
 }
 SUPPORTED_VERSIONS = " or ".join(build.version for build in BUILDS.values())
@@ -63,9 +108,16 @@ class Presets:
         if kind not in DESTINATION_TYPES:
             raise ValueError("Unknown destination type.")
         self.kind = kind
+        self.use_starter = path is None
         if path is None:
-            folder = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / "Fallout 4 Save Editor"
-            path = folder / "punchwarp-presets.sqlite3"
+            local = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+            relative = Path("Fallout 4 Save Editor") / "punchwarp-presets.sqlite3"
+            path = local / relative
+            if not path.is_file():
+                # Store Python can redirect LOCALAPPDATA writes into its package.
+                # Keep using an existing editor library when switching to the EXE.
+                stores = (local / "Packages").glob(f"PythonSoftwareFoundation.Python.*/LocalCache/Local/{relative.as_posix()}")
+                path = max((p for p in stores if p.is_file()), key=lambda p: p.stat().st_mtime_ns, default=path)
         self.path = Path(path)
 
     @contextmanager
@@ -74,13 +126,16 @@ class Presets:
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("PRAGMA foreign_keys = ON")
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version < 3 or write:
+            if version < 5 or write:
                 # Another editor may be upgrading the same library. Recheck
                 # under the write lock before changing the original table.
                 db.execute("BEGIN IMMEDIATE")
                 version = db.execute("PRAGMA user_version").fetchone()[0]
+                fresh = False
                 if version == 0:
-                    self.create_route_library(db)
+                    existing = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='presets'").fetchone()
+                    fresh = self.use_starter and existing is None
+                    self.create_route_library(db, default_routes=not fresh)
                     version = 1
                 if version == 1:
                     db.execute("ALTER TABLE routes ADD COLUMN position INTEGER NOT NULL DEFAULT 0")
@@ -102,19 +157,51 @@ class Presets:
                     db.execute("""INSERT INTO presets (route_id, kind, key, name, x, y, z, position)
                         SELECT route_id, 'punchwarp', key, name, x, y, z, position FROM punchwarp_v2""")
                     db.execute("DROP TABLE punchwarp_v2")
-                    db.execute("PRAGMA user_version = 3")
                     version = 3
-            if version != 3:
+                if version == 3:
+                    self.migrate_locations(db)
+                    version = 4
+                if version == 4:
+                    # The previous editor mirrored single labels into both
+                    # columns and did not record which field was entered.
+                    db.execute("UPDATE presets SET setup='' WHERE setup=destination")
+                    db.execute("PRAGMA user_version = 5")
+                    version = 5
+                if fresh:
+                    self.load_bundle(db, fresh=True)
+            if version != 5:
                 raise sqlite3.DatabaseError("This preset library requires a newer editor.")
             yield db
 
     @staticmethod
-    def create_route_library(db):
+    def migrate_locations(db):
+        db.execute("ALTER TABLE presets RENAME TO presets_v3")
+        db.execute("""CREATE TABLE presets (
+            route_id INTEGER NOT NULL REFERENCES routes(id), kind TEXT NOT NULL CHECK(kind IN ('punchwarp','coverslide')),
+            key TEXT NOT NULL, setup TEXT NOT NULL, destination TEXT NOT NULL, x REAL NOT NULL, y REAL NOT NULL,
+            z REAL NOT NULL, position INTEGER NOT NULL, PRIMARY KEY(route_id, kind, key)
+        )""")
+        rows = db.execute("SELECT route_id, kind, name, x, y, z, position FROM presets_v3 ORDER BY position, key").fetchall()
+        # Reserve literal labels first. Legacy aliases for the same pair keep
+        # their original text if splitting would otherwise merge two presets.
+        used = set()
+        for route, kind, name, x, y, z, pos in sorted(rows, key=lambda r: locations(r[2]).label != r[2]):
+            pair = locations(name)
+            if (route, kind, pair.key) in used:
+                pair = Locations.from_fields("", name)
+            db.execute("INSERT INTO presets VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                       (route, kind, pair.key, *pair, x, y, z, pos))
+            used.add((route, kind, pair.key))
+        db.execute("DROP TABLE presets_v3")
+
+    @staticmethod
+    def create_route_library(db, *, default_routes=True):
         db.execute("""CREATE TABLE routes (
             id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL UNIQUE, name TEXT NOT NULL
         )""")
-        for name in ("General", "Any%", "All Achievements", "Beginner (DAISY)"):
-            db.execute("INSERT INTO routes (key, name) VALUES (?, ?)", (name.casefold(), name))
+        if default_routes:
+            for name in ("General", "Any%", "All Achievements", "Beginner (DAISY)"):
+                db.execute("INSERT INTO routes (key, name) VALUES (?, ?)", (name.casefold(), name))
         legacy = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='presets'").fetchone()
         if legacy:
             db.execute("ALTER TABLE presets RENAME TO legacy_presets")
@@ -130,6 +217,34 @@ class Presets:
     def routes(self):
         with self.database() as db:
             return dict(db.execute("SELECT id, name FROM routes ORDER BY position, id"))
+
+    @staticmethod
+    def load_bundle(db, *, fresh=False):
+        routes = json.loads(BUNDLED_PRESETS.read_text(encoding="utf-8"))
+        if fresh and not any(route["id"] == GENERAL_ROUTE for route in routes):
+            raise ValueError("The bundled route library is missing its default tab.")
+        added_routes = added_presets = 0
+        for route in routes:
+            name = route["name"]
+            key = name.casefold()
+            added_routes += db.execute("""INSERT INTO routes (id, key, name, position)
+                SELECT ?, ?, ?, COALESCE(MAX(position), 0) + 1 FROM routes WHERE 1
+                ON CONFLICT(key) DO NOTHING""", (route["id"] if fresh else None, key, name)).rowcount
+            route_id, = db.execute("SELECT id FROM routes WHERE key=?", (key,)).fetchone()
+            for kind in DESTINATION_TYPES:
+                for preset in route[kind]:
+                    pair = (locations(preset["name"]) if "name" in preset else
+                            Locations.from_fields(preset.get("setup", ""), preset.get("destination", "")))
+                    xyz = coordinates(preset["xyz"], kind)
+                    added_presets += db.execute("""INSERT INTO presets (route_id, kind, key, setup, destination, x, y, z, position)
+                        SELECT ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(MAX(position), 0) + 1 FROM presets WHERE route_id=? AND kind=?
+                        ON CONFLICT(route_id, kind, key) DO NOTHING""",
+                        (route_id, kind, pair.key, *pair, *xyz, route_id, kind)).rowcount
+        return added_routes, added_presets
+
+    def import_bundled(self):
+        with self.database(write=True) as db:
+            return self.load_bundle(db)
 
     def save_route(self, name, route=None):
         name = name.strip()
@@ -158,36 +273,48 @@ class Presets:
                 raise ValueError("Move or delete the presets in this route first.") from None
 
     def all(self, route=GENERAL_ROUTE):
+        return [(pair.label, xyz) for pair, xyz in self.entries(route)]
+
+    def entries(self, route=GENERAL_ROUTE):
         with self.database() as db:
-            return [(name, (x, y, z)) for name, x, y, z in
-                    db.execute("SELECT name, x, y, z FROM presets WHERE route_id=? AND kind=? ORDER BY position, key",
+            return [(Locations(setup, destination), (x, y, z)) for setup, destination, x, y, z in
+                    db.execute("SELECT setup, destination, x, y, z FROM presets WHERE route_id=? AND kind=? ORDER BY position, key",
                                (route, self.kind))]
 
-    def save(self, name, values, route=GENERAL_ROUTE):
-        name = name.strip()
-        if not name:
-            raise ValueError("Enter a name for this preset.")
+    def save(self, name, values, route=GENERAL_ROUTE, *, previous=None, create_only=False):
+        pair = locations(name)
         xyz = coordinates(values, self.kind)
         with self.database() as db:
-            db.execute("""INSERT INTO presets (route_id, kind, key, name, x, y, z, position)
-                VALUES (?, ?, ?, ?, ?, ?, ?,
+            if previous is not None:
+                try:
+                    updated = db.execute("""UPDATE presets SET key=?, setup=?, destination=?, x=?, y=?, z=?
+                        WHERE route_id=? AND kind=? AND key=?""",
+                        (pair.key, *pair, *xyz, route, self.kind, locations(previous).key))
+                except sqlite3.IntegrityError:
+                    raise ValueError(f"This route already has a preset for “{pair.label}”.") from None
+                if not updated.rowcount:
+                    raise ValueError("The selected preset no longer exists.")
+                return
+            saved = db.execute("""INSERT INTO presets (route_id, kind, key, setup, destination, x, y, z, position)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?,
                     (SELECT COALESCE(MAX(position), 0) + 1 FROM presets WHERE route_id=? AND kind=?))
-                ON CONFLICT(route_id, kind, key) DO UPDATE SET name=excluded.name,
-                x=excluded.x, y=excluded.y, z=excluded.z""", (route, self.kind, name.casefold(), name, *xyz, route, self.kind))
+                ON CONFLICT(route_id, kind, key) DO UPDATE SET setup=excluded.setup, destination=excluded.destination,
+                x=excluded.x, y=excluded.y, z=excluded.z WHERE ?""",
+                (route, self.kind, pair.key, *pair, *xyz, route, self.kind, not create_only))
+            if not saved.rowcount:
+                raise ValueError("This preset already exists. Select its row to update it.")
 
     def delete(self, name, route=GENERAL_ROUTE):
         with self.database() as db:
-            db.execute("DELETE FROM presets WHERE route_id=? AND kind=? AND key=?", (route, self.kind, name.casefold()))
+            db.execute("DELETE FROM presets WHERE route_id=? AND kind=? AND key=?", (route, self.kind, locations(name).key))
 
     def duplicate(self, name, copy_name, route=GENERAL_ROUTE, *, destination=None):
-        copy_name = copy_name.strip()
-        if not copy_name:
-            raise ValueError("Enter a name for the copy.")
+        copy_pair = locations(copy_name)
         if destination is None:
             destination = route
         with self.database(write=True) as db:
             source = db.execute("SELECT position, x, y, z FROM presets WHERE route_id=? AND kind=? AND key=?",
-                                (route, self.kind, name.casefold())).fetchone()
+                                (route, self.kind, locations(name).key)).fetchone()
             if source is None:
                 raise ValueError("The selected preset no longer exists in this route.")
             position, x, y, z = source
@@ -198,26 +325,27 @@ class Presets:
                 position, = db.execute("SELECT COALESCE(MAX(position), 0) FROM presets WHERE route_id=? AND kind=?",
                                        (destination, self.kind)).fetchone()
             try:
-                copied = db.execute("""INSERT INTO presets (route_id, kind, key, name, position, x, y, z)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(route_id, kind, key) DO NOTHING""",
-                    (destination, self.kind, copy_name.casefold(), copy_name, position + 1, x, y, z)).rowcount
+                copied = db.execute("""INSERT INTO presets (route_id, kind, key, setup, destination, position, x, y, z)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(route_id, kind, key) DO NOTHING""",
+                    (destination, self.kind, copy_pair.key, *copy_pair, position + 1, x, y, z)).rowcount
             except sqlite3.IntegrityError:
                 raise ValueError("The destination route no longer exists.") from None
             if not copied:
-                raise ValueError(f"The destination route already has a preset named “{copy_name}”.")
+                raise ValueError(f"The destination route already has a preset named “{copy_pair.label}”.")
 
     def move(self, name, source, destination):
         if source == destination:
             return
+        pair = locations(name)
         with self.database() as db:
             moved = db.execute("""UPDATE OR IGNORE presets SET route_id=?,
                 position=(SELECT COALESCE(MAX(position), 0) + 1 FROM presets WHERE route_id=? AND kind=?)
                 WHERE route_id=? AND kind=? AND key=?""",
-                (destination, destination, self.kind, source, self.kind, name.casefold())).rowcount
+                (destination, destination, self.kind, source, self.kind, pair.key)).rowcount
             if not moved:
                 if db.execute("SELECT 1 FROM presets WHERE route_id=? AND kind=? AND key=?",
-                              (source, self.kind, name.casefold())).fetchone():
-                    raise ValueError(f"The destination route already has a preset named “{name}”.")
+                              (source, self.kind, pair.key)).fetchone():
+                    raise ValueError(f"The destination route already has a preset named “{pair.label}”.")
                 raise ValueError("The selected preset no longer exists in this route.")
 
     def reorder(self, route, step, *, preset=None):
@@ -233,7 +361,7 @@ class Presets:
             else:
                 positions = dict(db.execute("SELECT key, position FROM presets WHERE route_id=? AND kind=? ORDER BY position, key",
                                             (route, self.kind)))
-                key = preset.casefold()
+                key = locations(preset).key
                 update = "UPDATE presets SET position=? WHERE key=? AND route_id=? AND kind=?"
                 scope = (route, self.kind)
             if key not in positions:

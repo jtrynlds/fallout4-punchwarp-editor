@@ -1,0 +1,215 @@
+[
+  {
+    "id": 1,
+    "name": "Any% Beginner",
+    "punchwarp": [
+      {
+        "setup": "Vault 111 Radroach",
+        "destination": "",
+        "xyz": [
+          -3373.390625,
+          -145.83795166015625,
+          0.002277804771438241
+        ]
+      },
+      {
+        "setup": "Museum Roof",
+        "destination": "PWI (Fort Hagen)",
+        "xyz": [
+          -56770.3828125,
+          69554.90625,
+          7116.8349609375
+        ]
+      },
+      {
+        "setup": "Diamond City",
+        "destination": "Switchboard",
+        "xyz": [
+          4017.038818359375,
+          -96.0252456665039,
+          -1518.914306640625
+        ]
+      },
+      {
+        "setup": "Diamond City Stands",
+        "destination": "Memories",
+        "xyz": [
+          -890.2244873046875,
+          -1072.0467529296875,
+          -1153.58203125
+        ]
+      },
+      {
+        "setup": "Switchboard Exit",
+        "destination": "",
+        "xyz": [
+          4646.98876953125,
+          -2741.956787109375,
+          221.4123992919922
+        ]
+      },
+      {
+        "setup": "Memory Den",
+        "destination": "Greenetech",
+        "xyz": [
+          2263.134033203125,
+          128.6851348876953,
+          -0.013883762061595917
+        ]
+      },
+      {
+        "setup": "Greenetech",
+        "destination": "Courser",
+        "xyz": [
+          1476.2327880859375,
+          332.42205810546875,
+          1655.5543212890625
+        ]
+      },
+      {
+        "setup": "Cambridge",
+        "destination": "Advanced Systems Door",
+        "xyz": [
+          -2135.34814453125,
+          1604.2769775390625,
+          895.99951171875
+        ]
+      },
+      {
+        "setup": "Advanced Systems",
+        "destination": "Reactor",
+        "xyz": [
+          89.62352752685547,
+          999.9344482421875,
+          6634.998046875
+        ]
+      },
+      {
+        "setup": "Railroad HQ",
+        "destination": "COC (Institute Relay)",
+        "xyz": [
+          13305.166015625,
+          943.6110229492188,
+          3.076746940612793
+        ]
+      }
+    ],
+    "coverslide": [
+      {
+        "setup": "Goodneighbor",
+        "destination": "Museum",
+        "xyz": [
+          21673.67578125,
+          -11959.404296875,
+          633.9998779296875
+        ]
+      },
+      {
+        "setup": "Museum",
+        "destination": "Lexington",
+        "xyz": [
+          501.7511901855469,
+          326.1492919921875,
+          640.0000610351562
+        ]
+      }
+    ]
+  },
+  {
+    "id": 5,
+    "name": "Any% Negative Stacking",
+    "punchwarp": [
+      {
+        "setup": "Vault 111 Radroach",
+        "destination": "",
+        "xyz": [
+          -3373.390625,
+          -145.83795166015625,
+          0.002277804771438241
+        ]
+      },
+      {
+        "setup": "North of Vault 111",
+        "destination": "Museum Roof",
+        "xyz": [
+          -90477.625,
+          103404.1796875,
+          8156.8232421875
+        ]
+      },
+      {
+        "setup": "Museum Roof",
+        "destination": "PWI (Fort Hagen)",
+        "xyz": [
+          -56770.3828125,
+          69554.90625,
+          7116.8349609375
+        ]
+      },
+      {
+        "setup": "Diamond City Stands",
+        "destination": "Memories",
+        "xyz": [
+          -890.2244873046875,
+          -1072.0467529296875,
+          -1153.58203125
+        ]
+      },
+      {
+        "setup": "Switchboard Exit",
+        "destination": "",
+        "xyz": [
+          4646.98876953125,
+          -2741.956787109375,
+          221.4123992919922
+        ]
+      },
+      {
+        "setup": "Memory Den",
+        "destination": "Greenetech",
+        "xyz": [
+          2263.134033203125,
+          128.6851348876953,
+          -0.013883762061595917
+        ]
+      },
+      {
+        "setup": "Greenetech",
+        "destination": "Courser",
+        "xyz": [
+          1476.2327880859375,
+          332.42205810546875,
+          1655.5543212890625
+        ]
+      },
+      {
+        "setup": "Cambridge",
+        "destination": "Advanced Systems Door",
+        "xyz": [
+          -2135.34814453125,
+          1604.2769775390625,
+          895.99951171875
+        ]
+      },
+      {
+        "setup": "Advanced Systems",
+        "destination": "Reactor",
+        "xyz": [
+          89.62352752685547,
+          999.9344482421875,
+          6634.998046875
+        ]
+      },
+      {
+        "setup": "Railroad HQ",
+        "destination": "COC (Institute Relay)",
+        "xyz": [
+          13305.166015625,
+          943.6110229492188,
+          3.076746940612793
+        ]
+      }
+    ],
+    "coverslide": []
+  }
+]

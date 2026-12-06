@@ -1,5 +1,6 @@
 from contextlib import contextmanager
 import ctypes as ct
+import json
 import os
 from pathlib import Path
 import runpy
@@ -10,10 +11,44 @@ import tkinter as tk
 import unittest
 from unittest.mock import Mock, patch
 
-from punchwarp import COVERSLIDE, PUNCHWARP, EMPTY_DESTINATION, GENERAL_ROUTE, Fallout4, Presets, XYZ, check_image
+from punchwarp import BUNDLED_PRESETS, COVERSLIDE, PUNCHWARP, EMPTY_DESTINATION, GENERAL_ROUTE, Fallout4, Locations, Presets, XYZ, check_image
 
 
 class PunchwarpTests(unittest.TestCase):
+    def test_exe_reuses_the_store_python_library(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, LOCALAPPDATA=tmp):
+            relative = Path("Fallout 4 Save Editor/punchwarp-presets.sqlite3")
+            store = Path(tmp) / "Packages/PythonSoftwareFoundation.Python.3.13_test/LocalCache/Local" / relative
+            Presets(store).save("Shared", (1, 2, 3))
+            self.assertEqual(Presets().path, store)
+            self.assertEqual(Presets().all(), [("Shared", (1, 2, 3))])
+            standard = Path(tmp) / relative
+            Presets(standard).save("Desktop", (4, 5, 6))
+            self.assertEqual(Presets().path, standard)
+
+    def test_release_library_starts_in_route_order_and_merges_without_overwrites(self):
+        routes = json.loads(BUNDLED_PRESETS.read_text(encoding="utf-8"))
+        self.assertTrue(any(route["punchwarp"] or route["coverslide"] for route in routes))
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, LOCALAPPDATA=tmp):
+            library = Presets()
+            self.assertEqual(list(library.routes().items()), [(r["id"], r["name"]) for r in routes])
+            for route in routes:
+                for kind in (PUNCHWARP, COVERSLIDE):
+                    view = Presets(kind=kind)
+                    expected = [(Locations(p["setup"], p["destination"]), tuple(p["xyz"])) for p in route[kind]]
+                    self.assertEqual(view.entries(route["id"]), expected)
+            self.assertEqual(library.import_bundled(), (0, 0))
+            route, kind = next((r, k) for r in routes for k in (PUNCHWARP, COVERSLIDE) if r[k])
+            view = Presets(kind=kind)
+            first = route[kind][0]
+            name = Locations(first["setup"], first["destination"])
+            view.save(name, (1, 2, 3), route["id"])
+            view.import_bundled()
+            self.assertEqual(dict(view.entries(route["id"]))[name], (1, 2, 3))
+            view.delete(name, route["id"])
+            self.assertNotIn(name, dict(Presets(kind=kind).entries(route["id"])))
+            self.assertEqual(view.import_bundled(), (0, 1))
+
     @staticmethod
     def header(timestamp, size):
         header = bytearray(4096)
@@ -93,20 +128,20 @@ class PunchwarpTests(unittest.TestCase):
             self.addCleanup(root.destroy)
             editor = gui(root, library, lambda: game)
             root.update()
-            editor.name.set("Roof")
+            editor.destination.set("Roof")
             editor.save_button.invoke()
             root.update()
             editor.move_menu.invoke("Any%")
             root.update()
             self.assertEqual(editor.tabs.tab(editor.tabs.select(), "text"), "Any%")
-            self.assertEqual(editor.selected(), ("Roof", (1, 2, 3)))
+            self.assertEqual(editor.selected(), (Locations("", "Roof"), (1, 2, 3)))
             any_route = editor.route
             editor.tabs.select(editor.tables[GENERAL_ROUTE].master)
             root.update()
             self.assertEqual(editor.listing.get_children(), ())
-            self.assertFalse(editor.name.get())
+            self.assertFalse(editor.destination.get())
             self.assertTrue(editor.apply_button.instate(["disabled"]))
-            editor.name.set("Roof")
+            editor.destination.set("Roof")
             editor.set_fields((4, 5, 6))
             editor.save_button.invoke()
             root.update()
@@ -158,6 +193,83 @@ class PunchwarpTests(unittest.TestCase):
             self.assertEqual(reopened.all(), [("Tower", (4, 5, 6)), ("Cafe", (1, 2, 3))])
             self.assertEqual(reopened.all(2), [("Tower", (6, 7, 8)), ("Airport", (7, 8, 9))])
 
+    def test_v3_location_names_migrate_without_merging_or_reordering_presets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "legacy.sqlite3"
+            db = sqlite3.connect(path)
+            with db:
+                Presets.create_route_library(db)
+                db.execute("ALTER TABLE routes ADD COLUMN position INTEGER NOT NULL DEFAULT 0")
+                db.execute("DROP TABLE presets")
+                db.execute("""CREATE TABLE presets (route_id, kind, key, name, x, y, z, position,
+                            PRIMARY KEY(route_id, kind, key))""")
+                names = ("Diamond City (Switchboard)", "Roof (copy)", "HQ (Museum)", "HQ → Museum")
+                for n, name in enumerate(names):
+                    db.execute("INSERT INTO presets VALUES (1, 'punchwarp', ?, ?, ?, 8, -2, ?)",
+                               (name.casefold(), name, n, n))
+                db.execute("INSERT INTO presets VALUES (1, 'coverslide', 'museum (lexington)', 'Museum (Lexington)', 1, 2, 3, 0)")
+                db.execute("PRAGMA user_version=3")
+            db.close()
+            converted = [Locations("Diamond City", "Switchboard"), Locations("", "Roof (copy)"),
+                         Locations("", "HQ (Museum)"), Locations("HQ", "Museum")]
+            for _ in range(2):
+                self.assertEqual(Presets(path).entries(), [(pair, (n, 8, -2)) for n, pair in enumerate(converted)])
+                self.assertEqual(Presets(path, COVERSLIDE).entries(), [(Locations("Museum", "Lexington"), (1, 2, 3))])
+
+    def test_previous_editor_mirrored_labels_become_single_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "v4.sqlite3"
+            store = Presets(path, COVERSLIDE)
+            old = Locations("Roof", "Roof")
+            pair = Locations("Museum", "Lexington")
+            store.save(old, (1, 2, 3))
+            store.save(pair, (4, 5, 6))
+            with store.database() as db:
+                db.execute("PRAGMA user_version=4")
+            self.assertEqual(store.entries(), [(Locations("", "Roof"), (1, 2, 3)), (pair, (4, 5, 6))])
+            store.save(Locations("Roof", ""), (1, 2, 3), previous=old)
+            self.assertEqual(Presets(path, COVERSLIDE).entries()[0], (Locations("Roof", ""), (1, 2, 3)))
+
+    def test_gui_accepts_either_field_and_preserves_distinct_location_pairs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pairs.sqlite3"
+            library = Presets(path)
+            game = Mock()
+            xyz = (1, 2, 3)
+            game.read.return_value = xyz
+            gui = runpy.run_path(str(Path(__file__).with_name("Punchwarp Editor.pyw")))["PunchwarpEditor"]
+            root = tk.Tk()
+            root.withdraw()
+            self.addCleanup(root.destroy)
+            editor = gui(root, library, lambda: game)
+            root.update()
+            editor.save_button.invoke()
+            self.assertIn("setup location or a destination", editor.status.get())
+            pairs = []
+            for setup, destination in (("Museum Roof", ""), (" ", "Railroad HQ"), ("Diamond City", "Switchboard"),
+                                       ("Diamond City", "Memories")):
+                editor.new_button.invoke()
+                editor.setup.set(setup)
+                editor.destination.set(destination)
+                editor.save_button.invoke()
+                root.update()
+                pair = Locations(setup.strip(), destination)
+                pairs.append(pair)
+                self.assertEqual(editor.selected(), (pair, xyz))
+                self.assertEqual(editor.listing.item(pair.key, "values")[:2], tuple(pair))
+                self.assertEqual((editor.setup.get(), editor.destination.get()), tuple(pair))
+            editor.destination.set("SWITCHBOARD")
+            editor.save_button.invoke()
+            self.assertIn("already has a preset", editor.status.get())
+            editor.destination.set("Memory Den")
+            editor.save_button.invoke()
+            root.update()
+            pairs[-1] = Locations("Diamond City", "Memory Den")
+            self.assertEqual(Presets(path).entries(), [(pair, xyz) for pair in pairs])
+            with patch.object(editor, "ask_copy_locations", side_effect=lambda title, initial: initial):
+                editor.copy_menu.invoke("Any%")
+            self.assertEqual(Presets(path).entries(2), [(pairs[-1], xyz)])
+
     def test_gui_order_duplicate_and_copy(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "library.sqlite3"
@@ -197,26 +309,26 @@ class PunchwarpTests(unittest.TestCase):
             self.assertTrue(editor.down_button.instate(["disabled"]))
             editor.up_button.invoke()
             editor.right_button.invoke()
-            with patch("tkinter.simpledialog.askstring", side_effect=lambda *a, **kw: kw["initialvalue"]) as dialog:
+            with patch.object(editor, "ask_copy_locations", side_effect=lambda title, initial: initial) as dialog:
                 editor.duplicate_button.invoke()
                 root.update()
-                self.assertEqual(dialog.call_args.kwargs["initialvalue"], "Roof (copy)")
+                self.assertEqual(dialog.call_args.args[1].destination, "Roof (copy)")
                 self.assertEqual(editor.listing.get_children(), ("station", "roof", "roof (copy)", "cave"))
-                self.assertEqual(editor.selected(), ("Roof (copy)", (1, 0, -1)))
+                self.assertEqual(editor.selected(), (Locations("", "Roof (copy)"), (1, 0, -1)))
                 editor.listing.selection_set("roof")
                 root.update()
                 editor.duplicate_button.invoke()
-                self.assertEqual(dialog.call_args.kwargs["initialvalue"], "Roof (copy 2)")
+                self.assertEqual(dialog.call_args.args[1].destination, "Roof (copy 2)")
                 editor.listing.selection_set("roof")
                 root.update()
                 editor.copy_menu.invoke("Any%")
                 root.update()
-                self.assertEqual(dialog.call_args.kwargs["initialvalue"], "Roof (copy)")
+                self.assertEqual(dialog.call_args.args[1].destination, "Roof (copy)")
             self.assertEqual(editor.route, 2)
-            self.assertEqual(editor.selected(), ("Roof (copy)", (1, 0, -1)))
+            self.assertEqual(editor.selected(), (Locations("", "Roof (copy)"), (1, 0, -1)))
             self.assertEqual(editor.listing.get_children(), ("roof", "roof (copy)"))
-            for answer in ("ROOF", None):
-                with patch("tkinter.simpledialog.askstring", return_value=answer):
+            for answer in (Locations("", "ROOF"), None):
+                with patch.object(editor, "ask_copy_locations", return_value=answer):
                     editor.copy_menu.invoke("General")
                 self.assertEqual(editor.route, 2)
             editor.fields[0].set("7")
@@ -228,10 +340,10 @@ class PunchwarpTests(unittest.TestCase):
             reopened = gui(second_window, Presets(path), lambda: game)
             self.assertEqual(reopened.tabs.index(reopened.tables[GENERAL_ROUTE].master), 1)
             self.assertEqual(reopened.listing.get_children(), ("station", "roof", "roof (copy 2)", "roof (copy)", "cave"))
-            self.assertEqual(reopened.rows["roof"], ("Roof", (1, 0, -1)))
+            self.assertEqual(reopened.rows["roof"], (Locations("", "Roof"), (1, 0, -1)))
             reopened.open_route(2)
-            self.assertEqual(reopened.rows["roof"], ("Roof", (9, 9, 9)))
-            self.assertEqual(reopened.rows["roof (copy)"], ("Roof (copy)", (7, 0, -1)))
+            self.assertEqual(reopened.rows["roof"], (Locations("", "Roof"), (9, 9, 9)))
+            self.assertEqual(reopened.rows["roof (copy)"], (Locations("", "Roof (copy)"), (7, 0, -1)))
 
     def test_coverslide_lists_share_routes_and_isolate_all_preset_actions(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -251,12 +363,13 @@ class PunchwarpTests(unittest.TestCase):
             root.update()
             self.assertEqual(editor.listing.get_children(), ())
             self.assertEqual([field.get() for field in editor.fields], ["40", "50", "60"])
-            editor.name.set("HQ")
+            editor.setup.set("HQ")
             editor.save_button.invoke()
             root.update()
-            with patch("tkinter.simpledialog.askstring", side_effect=lambda *args, **kwargs: kwargs["initialvalue"]):
+            with patch.object(editor, "ask_copy_locations", side_effect=lambda title, initial: initial):
                 editor.duplicate_button.invoke()
                 root.update()
+                self.assertEqual(editor.selected()[0], Locations("HQ (copy)", ""))
                 editor.up_button.invoke()
                 self.assertEqual(editor.listing.get_children(), ("hq (copy)", "hq"))
                 editor.copy_menu.invoke("Any%")
@@ -298,9 +411,14 @@ class PunchwarpTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "Windows process-memory integration")
     def test_coverslide_relocates_cover_and_peek_together_on_the_current_player(self):
+        for timestamp, size, offset in ((0x563B8BA7, 0x07E72000, 0x630), (0x57A0FCD7, 0x06C52000, 0x698)):
+            build = check_image(self.header(timestamp, size))
+            with self.subTest(version=build.version):
+                self.assertEqual(build.cover.destination_offset, offset)
+                self.check_coverslide_apply(build)
+
+    def check_coverslide_apply(self, build):
         game = Fallout4()
-        build = check_image(self.header(0x57A0FCD7, 0x06C52000))
-        old_build = check_image(self.header(0x563B8BA7, 0x07E72000))
         process = ct.c_void_p(-1)
         pointer = ct.c_uint64()
         root = ct.addressof(pointer)
@@ -324,8 +442,6 @@ class PunchwarpTests(unittest.TestCase):
         def field(kind, *, write=False):
             yield process, game.destination_address(process, base, build, kind)
         with patch.object(game, "writable_region", region), patch.object(game, "field", field):
-            with self.assertRaisesRegex(ValueError, "verified"):
-                game.destination_address(process, base, old_build, COVERSLIDE)
             with self.assertRaisesRegex(ValueError, "Load a character"):
                 game.read(COVERSLIDE)
             for n, player in enumerate(players):
@@ -369,7 +485,7 @@ class PunchwarpTests(unittest.TestCase):
             self.addCleanup(root.destroy)
             editor = gui(root, Presets(path), lambda: game)
             self.assertEqual(XYZ.pack(*(float(v.get()) for v in editor.fields)), XYZ.pack(*initial))
-            editor.name.set("Cambridge")
+            editor.setup.set("Cambridge")
             editor.save_preset()
             root.update()
             self.assertEqual(Presets(path).all(), [("Cambridge", initial)])
@@ -379,7 +495,8 @@ class PunchwarpTests(unittest.TestCase):
             editor.apply_fields()
             expected = (13428.7861328125, 943.00067138671875, 2.7073252201080322)
             self.assertEqual(game.read(), expected)
-            editor.name.set("Railroad HQ")
+            editor.new_button.invoke()
+            editor.destination.set("Railroad HQ")
             editor.save_preset()
             root.update()
             editor.fields[0].set("0")
@@ -398,7 +515,8 @@ class PunchwarpTests(unittest.TestCase):
                 self.assertEqual(buffer.raw, b"HEAD" + XYZ.pack(*initial) + b"TAIL")
                 self.assertEqual(Presets(path).all(), [("Cambridge", initial), ("Railroad HQ", expected)])
             editor.read_game()
-            editor.name.set("CAMBRIDGE")
+            editor.setup.set("")
+            editor.destination.set("CAMBRIDGE")
             editor.fields[0].set("0")
             editor.save_preset()
             self.assertEqual(len(Presets(path).all()), 2)
