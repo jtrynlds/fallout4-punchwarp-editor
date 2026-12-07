@@ -1,9 +1,14 @@
 """Read and edit punchwarp and coverslide destinations by route."""
 import sqlite3
 import tkinter as tk
+from pathlib import Path
 from tkinter import messagebox, simpledialog, ttk
 
-from punchwarp import AXES, COVERSLIDE, DESTINATION_TYPES, GENERAL_ROUTE, Fallout4, Locations, Presets, coordinates
+from punchwarp import (AXES, COVERSLIDE, DEFAULT_WARP_DELAY_MS, DESTINATION_TYPES, GENERAL_ROUTE, PUNCHWARP,
+                       Fallout4, Locations, Presets, warp_delay_ms)
+
+POLL_INTERVAL_MS = 500
+INDICATORS = {True: ("Armed", "#14633c"), False: ("Disarmed", "#a42a30"), None: ("Unknown", "#555d66")}
 
 
 def display_xyz(xyz):
@@ -38,7 +43,9 @@ class PunchwarpEditor:
     def __init__(self, root, presets=None, game=Fallout4):
         self.root = root
         self.presets = presets if presets is not None else Presets()
-        self.game = game
+        self.game_factory = game
+        self._game = None
+        self.poll_id = None
         self.rows = {}
         self.route = None
         self.route_names = {}
@@ -47,19 +54,30 @@ class PunchwarpEditor:
         self.setup = tk.StringVar(root)
         self.destination = tk.StringVar(root)
         self.status = tk.StringVar(root)
+        self.warp_delay = tk.StringVar(root, str(DEFAULT_WARP_DELAY_MS))
         self.kind = tk.StringVar(root, self.presets.kind)
-        self.setup_hint = tk.StringVar(root, f"Set up a {self.kind.get()} in game before applying.")
+        self.setup_hint = tk.StringVar(root)
 
-        root.title("Fallout 4 Punchwarp and Coverslide Editor")
-        root.geometry("800x550")
-        root.minsize(560, 455)
+        root.title("Fallout 4 Warp Editor")
+        root.iconbitmap(default=str(Path(__file__).with_name("warp-editor.ico")))
+        root.geometry("800x580")
+        root.minsize(560, 485)
         body = ttk.Frame(root, padding=16)
         body.pack(fill="both", expand=True)
         body.columnconfigure(0, weight=1)
         body.rowconfigure(3, weight=1)
 
-        modes = ttk.Frame(body)
-        modes.grid(row=0, column=0, sticky="w", pady=(0, 10))
+        header = ttk.Frame(body)
+        header.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        lights = ttk.Frame(header)
+        lights.pack(anchor="w", pady=(0, 8))
+        self.indicators = {}
+        for kind in DESTINATION_TYPES:
+            label = tk.Label(lights, width=21, pady=3, foreground="white", relief="flat")
+            label.pack(side="left", padx=(0, 6))
+            self.indicators[kind] = label
+        modes = ttk.Frame(header)
+        modes.pack(anchor="w")
         self.mode_buttons = {}
         for kind in DESTINATION_TYPES:
             button = ttk.Radiobutton(modes, text=kind.capitalize(), value=kind,
@@ -75,9 +93,26 @@ class PunchwarpEditor:
             ttk.Label(coords, text=axis).grid(row=0, column=col, sticky="w", padx=3)
             ttk.Entry(coords, textvariable=field, width=15).grid(row=1, column=col, sticky="ew", padx=3)
         actions = ttk.Frame(coords)
-        actions.grid(row=2, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        actions.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(8, 0))
         ttk.Button(actions, text="Read from game", command=self.read_game).pack(side="left", padx=3)
-        ttk.Button(actions, text="Apply XYZ", command=self.apply_fields).pack(side="left", padx=3)
+        self.punchwarp_actions = ttk.Frame(actions)
+        self.arm_button = ttk.Button(self.punchwarp_actions, text="Arm punchwarp", command=self.arm_selected)
+        self.arm_button.pack(side="left")
+        self.disarm_button = ttk.Button(self.punchwarp_actions, text="Disarm punchwarp", command=self.disarm)
+        self.disarm_button.pack(side="left", padx=(6, 0))
+        full_delay_label = "Trigger-to-warp delay (ms)"
+        delay_label = ttk.Label(self.punchwarp_actions, text=full_delay_label)
+        delay_label.pack(side="left", padx=(8, 3))
+        ttk.Entry(self.punchwarp_actions, textvariable=self.warp_delay, width=5).pack(side="left")
+        full_label_width = delay_label.winfo_reqwidth()
+
+        def fit_delay_label(event):
+            full_width = self.punchwarp_actions.winfo_reqwidth() - delay_label.winfo_reqwidth() + full_label_width
+            delay_label.configure(text=full_delay_label if event.width >= full_width else "Delay (ms)")
+
+        self.punchwarp_actions.bind("<Configure>", fit_delay_label)
+        self.coverslide_button = ttk.Button(actions, text="Arm coverslide", command=self.arm_selected_coverslide)
+        self.disarm_coverslide_button = ttk.Button(actions, text="Disarm coverslide", command=self.disarm_coverslide)
 
         naming = ttk.Frame(body)
         naming.grid(row=2, column=0, sticky="ew", pady=12)
@@ -89,8 +124,6 @@ class PunchwarpEditor:
         self.save_button.grid(row=1, column=2)
         self.new_button = ttk.Button(naming, text="New preset", command=self.new_preset)
         self.new_button.grid(row=1, column=3, padx=(6, 0))
-        ttk.Label(naming, text="Fill in either location, or both.").grid(
-            row=2, column=0, columnspan=4, sticky="w", pady=(3, 0))
 
         self.tabs = ttk.Notebook(body)
         self.tabs.grid(row=3, column=0, sticky="nsew")
@@ -115,8 +148,6 @@ class PunchwarpEditor:
         self.right_button.state(["disabled"])
         buttons = ttk.Frame(body)
         buttons.grid(row=5, column=0, sticky="ew", pady=(6, 0))
-        self.apply_button = ttk.Button(buttons, text="Apply selected preset", command=self.apply_selected)
-        self.apply_button.pack(side="left")
         self.duplicate_button = ttk.Button(buttons, text="Duplicate…", command=self.copy_preset)
         self.duplicate_button.pack(side="left", padx=(6, 0))
         self.copy_button = ttk.Menubutton(buttons, text="Copy to route")
@@ -130,22 +161,66 @@ class PunchwarpEditor:
         self.delete_button = ttk.Button(buttons, text="Delete preset", command=self.delete_preset)
         self.delete_button.pack(side="left")
         ttk.Label(body, textvariable=self.status, wraplength=500).grid(row=6, column=0, sticky="w", pady=(9, 0))
+        self.update_mode_controls()
         self.select_preset()
         if self.refresh_routes(GENERAL_ROUTE):
             self.read_game()
+            try:
+                self.warp_delay.set(str(self.presets.load_warp_delay()))
+            except (OSError, ValueError, sqlite3.Error) as error:
+                self.status.set(f"Could not load the saved warp delay. {error}")
+        root.bind("<Destroy>", self.stop_polling, add="+")
+        self.poll_live_status()
+
+    def game(self):
+        if self._game is None:
+            self._game = self.game_factory()
+        return self._game
+
+    def refresh_live_status(self):
+        try:
+            states = self.game().armed_states()
+        except (OSError, ValueError):
+            states = {}
+        for kind, label in self.indicators.items():
+            state, color = INDICATORS[states.get(kind)]
+            label.configure(text=f"{kind.capitalize()}  ·  {state}", background=color)
+        for kind, button in ((PUNCHWARP, self.disarm_button), (COVERSLIDE, self.disarm_coverslide_button)):
+            button.state(["!disabled"] if states.get(kind) is True else ["disabled"])
+
+    def poll_live_status(self):
+        self.refresh_live_status()
+        self.poll_id = self.root.after(POLL_INTERVAL_MS, self.poll_live_status)
+
+    def stop_polling(self, event):
+        if event.widget is self.root and self.poll_id is not None:
+            self.root.after_cancel(self.poll_id)
+            self.poll_id = None
 
     def change_kind(self):
         kind = self.kind.get()
         if kind == self.presets.kind:
             return
         self.presets = Presets(self.presets.path, kind)
-        self.setup_hint.set(f"Set up a {kind} in game before applying.")
+        self.update_mode_controls()
         self.coordinate_frame.configure(text=f"{kind.capitalize()} destination")
         self.clear_labels()
         for field in self.fields:
             field.set("")
         if self.route is not None and self.refresh():
             self.read_game()
+
+    def update_mode_controls(self):
+        if self.presets.kind == COVERSLIDE:
+            self.punchwarp_actions.pack_forget()
+            self.coverslide_button.pack(side="left")
+            self.disarm_coverslide_button.pack(side="left", padx=(6, 0))
+            self.setup_hint.set("Pause with aim released to arm a preset.")
+        else:
+            self.coverslide_button.pack_forget()
+            self.disarm_coverslide_button.pack_forget()
+            self.punchwarp_actions.pack(side="left", fill="x", expand=True)
+            self.setup_hint.set("Pause outside VATS to arm a preset.")
 
     def add_tab(self, route, name):
         table = ttk.Frame(self.tabs)
@@ -354,7 +429,7 @@ class PunchwarpEditor:
             if key not in self.rows:
                 self.listing.delete(key)
         for key, (name, xyz) in self.rows.items():
-            values = (*name, *display_xyz(xyz))
+            values = (*name, *(round(value) for value in xyz))
             if self.listing.exists(key):
                 self.listing.item(key, values=values)
             else:
@@ -383,7 +458,7 @@ class PunchwarpEditor:
 
     def select_preset(self, _event=None, *, keep_fields=False):
         preset = self.selected()
-        for button in (self.apply_button, self.delete_button, self.duplicate_button):
+        for button in (self.coverslide_button, self.arm_button, self.delete_button, self.duplicate_button):
             button.state(["!disabled" if preset else "disabled"])
         for button in (self.move_button, self.copy_button):
             button.state(["!disabled" if preset and len(self.tables) > 1 else "disabled"])
@@ -410,28 +485,63 @@ class PunchwarpEditor:
         except (OSError, ValueError) as error:
             self.status.set(str(error))
 
-    def apply(self, values, name=None):
+    def arm_selected_coverslide(self):
+        preset = self.selected()
+        if self.presets.kind != COVERSLIDE or preset is None:
+            return
+        name, xyz = preset
         try:
-            game = self.game()
-            kind = self.presets.kind
-            xyz = game.apply(coordinates(values, kind), kind)
-            self.set_fields(xyz)
-            label = f"preset “{name.label}”" if name else "coordinates"
-            if kind == COVERSLIDE:
-                self.status.set(f"Applied {label} in {game.display_name}. Verified the cover and peek positions.")
-            else:
-                self.status.set(f"Applied {label} to the {kind} destination in {game.display_name} and verified all three values.")
+            self.game().arm_coverslide(xyz)
         except (OSError, ValueError) as error:
             self.status.set(str(error))
+            return
+        self.set_fields(xyz)
+        self.status.set(f"Armed “{name.label}”. Aim down sights to trigger the coverslide.")
+        self.refresh_live_status()
 
-    def apply_fields(self):
-        self.apply([field.get() for field in self.fields])
+    def disarm_coverslide(self):
+        if self.presets.kind != COVERSLIDE:
+            return
+        try:
+            changed = self.game().disarm_coverslide()
+        except (OSError, ValueError) as error:
+            self.status.set(str(error))
+            return
+        self.status.set("Coverslide disarmed." if changed else "Coverslide was already disarmed.")
+        self.refresh_live_status()
 
-    def apply_selected(self):
+    def arm_selected(self):
         preset = self.selected()
-        if preset:
-            name, xyz = preset
-            self.apply(xyz, name)
+        if self.presets.kind == COVERSLIDE or preset is None:
+            return
+        name, xyz = preset
+        try:
+            delay = warp_delay_ms(self.warp_delay.get())
+            game = self.game()
+            game.arm_punchwarp(xyz, delay_ms=delay)
+        except (OSError, ValueError) as error:
+            self.status.set(str(error))
+            return
+        self.set_fields(xyz)
+        message = f"Armed “{name.label}” with a {delay} ms delay. Trigger it with a reachable melee VATS attack."
+        try:
+            self.presets.save_warp_delay(delay)
+        except (OSError, sqlite3.Error) as error:
+            message += f" Could not save the delay preference. {error}"
+        self.status.set(message)
+        self.refresh_live_status()
+
+    def disarm(self):
+        if self.presets.kind == COVERSLIDE:
+            return
+        try:
+            game = self.game()
+            changed = game.disarm_punchwarp()
+        except (OSError, ValueError) as error:
+            self.status.set(str(error))
+            return
+        self.status.set("Punchwarp disarmed." if changed else "Punchwarp was already disarmed.")
+        self.refresh_live_status()
 
     def save_preset(self):
         if self.route is None:

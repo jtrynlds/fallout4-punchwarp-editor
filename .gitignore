@@ -4,5 +4,6 @@ __pycache__/
 build/
 dist/
 *.spec
+!Fallout4-Punchwarp-Editor-Windows-x64.spec
 *.sqlite3*
 *.fos

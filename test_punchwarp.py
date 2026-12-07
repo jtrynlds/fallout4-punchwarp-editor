@@ -11,10 +11,252 @@ import tkinter as tk
 import unittest
 from unittest.mock import Mock, patch
 
-from punchwarp import BUNDLED_PRESETS, COVERSLIDE, PUNCHWARP, EMPTY_DESTINATION, GENERAL_ROUTE, Fallout4, Locations, Presets, XYZ, check_image
+from punchwarp import (BUILDS, BUNDLED_PRESETS, COVERSLIDE, COVER_ADS_READY, COVER_IDLE, COVER_TIMER_IDLE,
+                       DEFAULT_WARP_DELAY_MS, PUNCHWARP, EMPTY_DESTINATION, GENERAL_ROUTE,
+                       CoverSetup, Fallout4, Locations, Presets, XYZ, check_image)
 
 
 class PunchwarpTests(unittest.TestCase):
+    def test_rearm_retained_path_publishes_only_after_checking_xyz(self):
+        for build in BUILDS.values():
+            with self.subTest(build=build.version):
+                self.check_rearm(build)
+
+    def check_rearm(self, build):
+        region = ct.create_string_buffer(256)
+        flag = ct.addressof(region) + 8
+        dest = flag + 216
+        base = dest - build.coordinate_rva
+        elapsed, limit = ct.c_float(0), ct.c_float(1.0)
+        build = build._replace(path_timer=(ct.addressof(elapsed) - base, ct.addressof(limit) - base))
+        path = ct.create_string_buffer(32)
+        struct.pack_into("<QI", path, 0, base + build.pathing_vtable_rva, 1)
+        struct.pack_into("<QI", region, dest - 16 - ct.addressof(region), ct.addressof(path), 1)
+        struct.pack_into("<f", region, dest - 88 - ct.addressof(region), -1.0)
+        ct.memmove(dest, EMPTY_DESTINATION, XYZ.size)
+        game = Fallout4()
+
+        @contextmanager
+        def session(*, write):
+            self.assertTrue(write)
+            yield ct.c_void_p(-1), base, build
+        with patch.object(game, "session", session), patch.object(game, "writable_region"), \
+                patch.object(game, "write_verified", wraps=game.write_verified) as write:
+            for off, fmt, invalid in [(-16, "<Q", 0), (-8, "<I", 0), (-88, "<f", .4),
+                                      (-92, "<f", 1.5), (-216, "<I", 2)]:
+                with self.subTest(offset=off):
+                    old = region.raw
+                    struct.pack_into(fmt, region, dest + off - ct.addressof(region), invalid)
+                    with self.assertRaises(ValueError):
+                        game.arm_punchwarp((10, 20, 30))
+                    write.assert_not_called()
+                    region.raw = old
+            original = region.raw
+            old_path = path.raw
+            for off, fmt, invalid in [(0, "<Q", 0), (8, "<I", 2)]:
+                struct.pack_into(fmt, path, off, invalid)
+                with self.assertRaises(ValueError):
+                    game.arm_punchwarp((10, 20, 30))
+                write.assert_not_called()
+                path.raw = old_path
+            self.assertEqual(game.arm_punchwarp((10, 20, 30)), (10, 20, 30))
+            self.assertEqual([(c.args[1], c.args[2]) for c in write.call_args_list],
+                             [(dest, XYZ.pack(10, 20, 30)), (flag, b"\x01")])
+            expected = bytearray(original)
+            expected[8] = 1
+            expected[224:236] = XYZ.pack(10, 20, 30)
+            self.assertEqual(region.raw, bytes(expected))
+            write.reset_mock()
+            game.arm_punchwarp((-1, -2, 0))
+            self.assertEqual(write.call_count, 1)
+            self.assertEqual(path.raw, old_path)
+            write.reset_mock()
+            self.assertTrue(game.disarm_punchwarp())
+            self.assertEqual([(c.args[1], c.args[2]) for c in write.call_args_list],
+                             [(flag, b"\x00"), (dest, EMPTY_DESTINATION)])
+            self.assertEqual(region.raw, original)
+            self.assertEqual(path.raw, old_path)
+            write.reset_mock()
+            self.assertFalse(game.disarm_punchwarp())
+            write.assert_not_called()
+            for delay in (750, 1500, 0):
+                write.reset_mock()
+                game.arm_punchwarp((10, 20, 30), delay_ms=delay)
+                self.assertEqual([c.args[1] for c in write.call_args_list],
+                                 [dest, ct.addressof(elapsed), flag])
+                self.assertAlmostEqual(elapsed.value, limit.value - delay / 1000)
+                self.assertEqual(limit.value, 1.0)
+                self.assertTrue(game.disarm_punchwarp())
+                self.assertAlmostEqual(elapsed.value, limit.value - delay / 1000)
+            limit.value = 1.5
+            game.arm_punchwarp((10, 20, 30), delay_ms=750)
+            self.assertEqual(elapsed.value, 0.75)
+            limit.value = float("nan")
+            write.reset_mock()
+            with self.assertRaisesRegex(ValueError, "path timeout"):
+                game.arm_punchwarp((10, 20, 30), delay_ms=750)
+            write.assert_not_called()
+            region.raw = original
+
+            def path_changes(process, addr, data):
+                ct.memmove(addr, data, len(data))
+                ct.memset(dest - 16, 0, 8)
+
+            write.side_effect = path_changes
+            with self.assertRaises(ValueError):
+                game.arm_punchwarp((10, 20, 30))
+            self.assertEqual(region.raw[8], 0)
+
+    def test_disarm_handles_stale_xyz_and_stops_if_vats_changes(self):
+        game = Fallout4()
+        build = next(iter(BUILDS.values()))
+        process, base = 1, 0x10000000
+        dest = base + build.coordinate_rva
+        xyz = XYZ.pack(1, 2, 3)
+
+        @contextmanager
+        def session(*, write):
+            yield process, base, build
+
+        with patch.object(game, "session", session), patch.object(game, "idle_punchwarp_state") as state, \
+                patch.object(game, "write_verified") as write:
+            state.side_effect = [(0, 0, xyz), (0, 0, xyz), (0, 0, EMPTY_DESTINATION)]
+            self.assertTrue(game.disarm_punchwarp())
+            write.assert_called_once_with(process, dest, EMPTY_DESTINATION)
+            write.reset_mock()
+            state.side_effect = [(101, 1, xyz), (102, 1, XYZ.pack(4, 5, 6))]
+            with self.assertRaisesRegex(OSError, "changed during disarm"):
+                game.disarm_punchwarp()
+            write.assert_called_once_with(process, dest - 216, b"\x00")
+
+    def test_live_states_and_coverslide_disarm_on_both_builds(self):
+        game = Fallout4()
+        proc = ct.c_void_p(-1)
+        cover = ct.create_string_buffer(48)
+        cover_addr = ct.addressof(cover)
+        path = ct.c_uint64()
+        punch = bytearray(228)
+        struct.pack_into("<Q", punch, 200, ct.addressof(path))
+        punch[-12:] = XYZ.pack(11, 22, 33)
+        for build in BUILDS.values():
+            path.value = build.pathing_vtable_rva
+            @contextmanager
+            def session(*, write=False):
+                modes.append(write)
+                yield proc, 0, build
+            with (patch.object(game, "session", session), patch.object(game, "writable_region"),
+                  patch.object(game, "destination_address", return_value=cover_addr),
+                  patch.object(game, "punchwarp_block", return_value=punch),
+                  patch.object(game, "write_verified", wraps=game.write_verified) as write):
+                live_timer = struct.pack("<f", 0.083)
+                legacy = build.cover.legacy_timer
+                for flag, timer, expected in ((0, COVER_TIMER_IDLE, False), (3, COVER_TIMER_IDLE, True),
+                                               (0, live_timer, legacy), (3, live_timer, True),
+                                               (1, COVER_TIMER_IDLE, None)):
+                    with self.subTest(build=build.version, flag=flag, timer=timer):
+                        modes = []
+                        initial = XYZ.pack(2, 4, 3) * 2 + timer + b"GUARD123" + struct.pack("<I", flag) + b"KEEPTHIS"
+                        cover.raw = initial
+                        write.reset_mock()
+                        for active in (0, 1, 7):
+                            punch[0] = active
+                            result = game.armed_states()
+                            self.assertIs(result[PUNCHWARP], {0: False, 1: True, 7: None}[active])
+                            self.assertIs(result[COVERSLIDE], expected)
+                        self.assertEqual(modes, [False] * 3)
+                        write.assert_not_called()
+                        if expected is None:
+                            with self.assertRaisesRegex(ValueError, "Release aim"):
+                                game.disarm_coverslide()
+                        else:
+                            self.assertIs(game.disarm_coverslide(), expected)
+                            self.assertFalse(game.disarm_coverslide())
+                        final = bytearray(initial)
+                        if expected:
+                            final[36:40] = COVER_IDLE
+                            if legacy:
+                                final[24:28] = COVER_TIMER_IDLE
+                        self.assertEqual(cover.raw, bytes(final))
+                        self.assertEqual(write.call_count, int(flag == 3) + int(legacy and timer == live_timer))
+                punch[0] = 1
+                path.value = 0
+                self.assertIsNone(game.armed_states()[PUNCHWARP])
+                path.value = build.pathing_vtable_rva
+                with patch.object(game, "destination_address", side_effect=ValueError("Player loading")):
+                    self.assertEqual(game.armed_states(), {PUNCHWARP: True, COVERSLIDE: None})
+                cover.raw = bytes(24) + COVER_TIMER_IDLE + bytes(20)
+                with patch.object(game, "punchwarp_block", side_effect=OSError("Unreadable")):
+                    self.assertEqual(game.armed_states(), {PUNCHWARP: None, COVERSLIDE: False})
+
+    def test_coverslide_changed_before_disarm(self):
+        game = Fallout4()
+        build = next(iter(BUILDS.values()))
+        armed = CoverSetup(bytes(24), COVER_TIMER_IDLE, COVER_ADS_READY)
+        @contextmanager
+        def session(*, write):
+            yield None, 0, build
+        with (patch.object(game, "session", session), patch.object(game, "cover_address", return_value=123),
+              patch.object(game, "cover_setup", side_effect=[armed, armed._replace(state=COVER_IDLE)]),
+              patch.object(game, "write_verified") as write):
+            with self.assertRaisesRegex(OSError, "changed during disarm"):
+                game.disarm_coverslide()
+            write.assert_not_called()
+
+    def test_status_poll_and_disarm_controls_follow_the_game(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game = Mock()
+            game.read.return_value = (0, 0, 0)
+            game.armed_states.return_value = {PUNCHWARP: True, COVERSLIDE: False}
+            gui = runpy.run_path(str(Path(__file__).with_name("Punchwarp Editor.pyw")))["PunchwarpEditor"]
+            root = tk.Tk()
+            root.withdraw()
+            self.addCleanup(root.destroy)
+            editor = gui(root, Presets(Path(tmp) / "live.db"), lambda: game)
+            root.update()
+            punch, slide = editor.indicators[PUNCHWARP], editor.indicators[COVERSLIDE]
+            self.assertIn("Armed", punch.cget("text"))
+            self.assertIn("Disarmed", slide.cget("text"))
+            green, red = punch.cget("background"), slide.cget("background")
+            self.assertNotEqual(green, red)
+            self.assertFalse(editor.disarm_button.instate(["disabled"]))
+            self.assertTrue(editor.disarm_coverslide_button.instate(["disabled"]))
+            editor.mode_buttons[COVERSLIDE].invoke()
+            self.assertEqual(editor.disarm_coverslide_button.winfo_manager(), "pack")
+            editor.disarm_coverslide_button.invoke()
+            game.disarm_coverslide.assert_not_called()
+            editor.status.set("Saved preset")
+            # Run the next real Tk timer, simulating a setup made in game.
+            game.armed_states.return_value = {PUNCHWARP: False, COVERSLIDE: True}
+            done = tk.BooleanVar(root)
+            root.after(550, done.set, True)
+            root.wait_variable(done)
+            self.assertEqual((punch.cget("background"), slide.cget("background")), (red, green))
+            self.assertTrue(editor.disarm_button.instate(["disabled"]))
+            self.assertEqual(editor.status.get(), "Saved preset")
+            self.assertIsNone(editor.selected())
+            def disarm():
+                game.armed_states.return_value[COVERSLIDE] = False
+                return True
+            game.disarm_coverslide.side_effect = disarm
+            editor.disarm_coverslide_button.invoke()
+            game.disarm_coverslide.assert_called_once_with()
+            self.assertEqual(editor.status.get(), "Coverslide disarmed.")
+            self.assertTrue(editor.disarm_coverslide_button.instate(["disabled"]))
+            game.armed_states.side_effect = OSError("Game closed")
+            editor.refresh_live_status()
+            for label in (punch, slide):
+                self.assertIn("Unknown", label.cget("text"))
+                self.assertNotIn(label.cget("background"), (green, red))
+            self.assertTrue(editor.disarm_button.instate(["disabled"]))
+            self.assertTrue(editor.disarm_coverslide_button.instate(["disabled"]))
+            game.armed_states.side_effect = None
+            game.armed_states.return_value = {PUNCHWARP: True, COVERSLIDE: None}
+            editor.refresh_live_status()
+            self.assertEqual(punch.cget("background"), green)
+            self.assertFalse(editor.disarm_button.instate(["disabled"]))
+            self.assertTrue(editor.disarm_coverslide_button.instate(["disabled"]))
+            self.assertEqual(editor.status.get(), "Coverslide disarmed.")
+
     def test_exe_reuses_the_store_python_library(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, LOCALAPPDATA=tmp):
             relative = Path("Fallout 4 Save Editor/punchwarp-presets.sqlite3")
@@ -120,6 +362,7 @@ class PunchwarpTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             library = Presets(Path(tmp) / "routes.sqlite3")
             game = Mock(display_name="Fallout 4")
+            game.armed_states.return_value = {PUNCHWARP: True, COVERSLIDE: False}
             game.read.return_value = (1, 2, 3)
             game.apply.side_effect = lambda xyz, kind: xyz
             gui = runpy.run_path(str(Path(__file__).with_name("Punchwarp Editor.pyw")))["PunchwarpEditor"]
@@ -140,7 +383,12 @@ class PunchwarpTests(unittest.TestCase):
             root.update()
             self.assertEqual(editor.listing.get_children(), ())
             self.assertFalse(editor.destination.get())
-            self.assertTrue(editor.apply_button.instate(["disabled"]))
+            self.assertTrue(editor.arm_button.instate(["disabled"]))
+            self.assertEqual(editor.coverslide_button.winfo_manager(), "")
+            game.disarm_punchwarp.return_value = True
+            editor.disarm_button.invoke()
+            game.disarm_punchwarp.assert_called_once_with()
+            self.assertEqual(editor.status.get(), "Punchwarp disarmed.")
             editor.destination.set("Roof")
             editor.set_fields((4, 5, 6))
             editor.save_button.invoke()
@@ -154,8 +402,12 @@ class PunchwarpTests(unittest.TestCase):
             root.update()
             editor.listing.selection_set("roof")
             root.update()
-            editor.apply_button.invoke()
-            game.apply.assert_called_once_with((1, 2, 3), PUNCHWARP)
+            editor.set_fields((8, 8, 8))
+            editor.warp_delay.set("600")
+            editor.arm_button.invoke()
+            game.arm_punchwarp.assert_called_once_with((1, 2, 3), delay_ms=600)
+            game.apply.assert_not_called()
+            self.assertEqual([field.get() for field in editor.fields], ["1", "2", "3"])
             with patch("tkinter.simpledialog.askstring", return_value="New run"):
                 editor.route_menu.invoke("New route…")
             root.update()
@@ -235,6 +487,7 @@ class PunchwarpTests(unittest.TestCase):
             path = Path(tmp) / "pairs.sqlite3"
             library = Presets(path)
             game = Mock()
+            game.armed_states.return_value = {}
             xyz = (1, 2, 3)
             game.read.return_value = xyz
             gui = runpy.run_path(str(Path(__file__).with_name("Punchwarp Editor.pyw")))["PunchwarpEditor"]
@@ -279,6 +532,7 @@ class PunchwarpTests(unittest.TestCase):
             library.save("Roof", (9, 9, 9), 2)
             gui = runpy.run_path(str(Path(__file__).with_name("Punchwarp Editor.pyw")))["PunchwarpEditor"]
             game = Mock(display_name="Fallout 4")
+            game.armed_states.return_value = {}
             game.read.return_value = (0, 0, 0)
             root = tk.Tk()
             root.withdraw()
@@ -352,6 +606,7 @@ class PunchwarpTests(unittest.TestCase):
             for route in (GENERAL_ROUTE, 2):
                 punches.save("HQ", (900, 901, 902), route)
             game = Mock(display_name="Fallout 4 1.7.9.0")
+            game.armed_states.return_value = {PUNCHWARP: True, COVERSLIDE: False}
             game.read.side_effect = lambda kind: (40, 50, 60) if kind == COVERSLIDE else (1, 2, 3)
             game.apply.side_effect = lambda values, kind: values
             gui = runpy.run_path(str(Path(__file__).with_name("Punchwarp Editor.pyw")))["PunchwarpEditor"]
@@ -362,6 +617,10 @@ class PunchwarpTests(unittest.TestCase):
             editor.mode_buttons[COVERSLIDE].invoke()
             root.update()
             self.assertEqual(editor.listing.get_children(), ())
+            self.assertEqual(editor.punchwarp_actions.winfo_manager(), "")
+            editor.disarm_button.invoke()
+            game.disarm_punchwarp.assert_not_called()
+            game.apply.assert_not_called()
             self.assertEqual([field.get() for field in editor.fields], ["40", "50", "60"])
             editor.setup.set("HQ")
             editor.save_button.invoke()
@@ -374,8 +633,18 @@ class PunchwarpTests(unittest.TestCase):
                 self.assertEqual(editor.listing.get_children(), ("hq (copy)", "hq"))
                 editor.copy_menu.invoke("Any%")
                 root.update()
-            editor.apply_button.invoke()
-            game.apply.assert_called_once_with((40, 50, 60), COVERSLIDE)
+            self.assertEqual(editor.coverslide_button.winfo_manager(), "pack")
+            self.assertEqual(editor.coverslide_button.cget("text"), "Arm coverslide")
+            editor.coverslide_button.invoke()
+            game.arm_coverslide.assert_called_once_with((40, 50, 60))
+            self.assertIn("Aim down sights", editor.status.get())
+            game.apply.assert_not_called()
+            game.arm_coverslide.side_effect = ValueError("Release aim")
+            editor.coverslide_button.invoke()
+            self.assertEqual(editor.status.get(), "Release aim")
+            game.arm_coverslide.reset_mock(side_effect=True)
+            editor.arm_button.invoke()
+            game.arm_punchwarp.assert_not_called()
             editor.open_route(GENERAL_ROUTE, "hq")
             editor.move_menu.invoke("Any%")
             root.update()
@@ -391,6 +660,35 @@ class PunchwarpTests(unittest.TestCase):
             self.assertEqual(punches.all(2), [("HQ", (900, 901, 902))])
             self.assertEqual(punches.all(), punches.all(2))
             self.assertIsNone(editor.selected())
+            self.assertTrue(editor.arm_button.instate(["disabled"]))
+            self.assertEqual(editor.coverslide_button.winfo_manager(), "")
+            editor.coverslide_button.invoke()
+            game.arm_coverslide.assert_not_called()
+
+            self.assertEqual(editor.punchwarp_actions.winfo_manager(), "pack")
+            game.disarm_punchwarp.return_value = False
+            editor.disarm_button.invoke()
+            self.assertIn("already disarmed", editor.status.get())
+            editor.listing.selection_set("hq")
+            root.update()
+            editor.set_fields((10, 20, 30))
+            editor.arm_button.invoke()
+            game.arm_punchwarp.assert_called_once_with((900, 901, 902), delay_ms=DEFAULT_WARP_DELAY_MS)
+            self.assertIn("reachable melee VATS", editor.status.get())
+            for invalid in ("", "NaN", "-1", "1501", "0.75"):
+                editor.warp_delay.set(invalid)
+                editor.arm_button.invoke()
+                self.assertEqual(game.arm_punchwarp.call_count, 1)
+                self.assertIn("milliseconds", editor.status.get())
+            editor.warp_delay.set("900")
+            editor.arm_button.invoke()
+            game.arm_punchwarp.assert_called_with((900, 901, 902), delay_ms=900)
+            self.assertEqual(Presets(path).load_warp_delay(), 900)
+            editor.warp_delay.set("500")
+            game.arm_punchwarp.side_effect = ValueError("No retained path")
+            editor.arm_button.invoke()
+            self.assertEqual(editor.status.get(), "No retained path")
+            self.assertEqual(Presets(path).load_warp_delay(), 900)
 
     def test_v2_ordered_presets_migrate_into_punchwarp_list(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -408,6 +706,63 @@ class PunchwarpTests(unittest.TestCase):
             self.assertEqual(Presets(path, COVERSLIDE).all(), [])
             self.assertEqual(Presets(path).all(), [("Tower",(4,5,6)), ("Alpha",(1,2,3))])
             self.assertEqual(list(Presets(path).routes()), [4,3,2,1])
+
+    @unittest.skipUnless(os.name == "nt", "Windows process-memory integration")
+    def test_arm_coverslide_from_idle_or_armed(self):
+        game = Fallout4()
+        proc = ct.c_void_p(-1)
+        player = ct.create_string_buffer(0x720)
+        for build in BUILDS.values():
+            address = ct.addressof(player) + build.cover.destination_offset
+            old_pair = XYZ.pack(9, 20, 31) + XYZ.pack(12, 18, 32)
+            timers = struct.pack("<3f", -4, 0.125, 15)
+            for state in (0, 3, 1):
+                with self.subTest(build=build.version, state=state):
+                    original = b"HEAD" + old_pair + timers + struct.pack("<i", state) + b"TAIL"
+                    ct.memmove(address - 4, original, len(original))
+                    @contextmanager
+                    def session(*, write):
+                        self.assertTrue(write)
+                        yield proc, 0, build
+                    with (patch.object(game, "session", session),
+                          patch.object(game, "destination_address", return_value=address),
+                          patch.object(game, "writable_region") as region,
+                          patch.object(game, "write_verified", wraps=game.write_verified) as write):
+                        if state == 1:
+                            with self.assertRaisesRegex(ValueError, "Release aim"):
+                                game.arm_coverslide((40, 50, 60))
+                            write.assert_not_called()
+                            self.assertEqual(ct.string_at(address-4, len(original)), original)
+                            continue
+                        target = (40, 50, 60)
+                        expected_peek = (43, 48, 61) if state == 3 else target
+                        self.assertEqual(game.arm_coverslide(target), target)
+                        region.assert_called_once_with(proc, address, 40, 0x20000)
+                        self.assertEqual([c.args[1] for c in write.call_args_list],
+                                         [address] if state == 3 else [address, address + 36])
+                        expected = b"HEAD" + XYZ.pack(*target) + XYZ.pack(*expected_peek) + timers + struct.pack("<i", 3) + b"TAIL"
+                        self.assertEqual(ct.string_at(address-4, len(original)), expected)
+                        write.reset_mock()
+                        game.arm_coverslide(target)
+                        write.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "Windows process-memory integration")
+    def test_arm_coverslide_does_not_activate_after_player_changes(self):
+        game = Fallout4()
+        build = next(iter(BUILDS.values()))
+        player = ct.create_string_buffer(44)
+        address = ct.addressof(player)
+        @contextmanager
+        def session(*, write):
+            yield ct.c_void_p(-1), 0, build
+        with (patch.object(game, "session", session),
+              patch.object(game, "writable_region"),
+              patch.object(game, "destination_address", side_effect=[address, address, address, address + 8]),
+              patch.object(game, "write_verified", wraps=game.write_verified) as write):
+            with self.assertRaisesRegex(OSError, "loaded player changed"):
+                game.arm_coverslide((1, 2, 3))
+            write.assert_called_once()
+            self.assertEqual(player.raw[36:40], bytes(4))
 
     @unittest.skipUnless(os.name == "nt", "Windows process-memory integration")
     def test_coverslide_relocates_cover_and_peek_together_on_the_current_player(self):
@@ -467,8 +822,7 @@ class PunchwarpTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "Windows process-memory integration")
     def test_gui_live_fields_and_stored_presets(self):
-        # Use the normal Windows read, write and verification calls on a local test
-        # buffer. Guard bytes on both sides must survive every write.
+        # Read from a local buffer. Editing or saving a preset only updates the library.
         game = Fallout4()
         initial = (-2135.34814453125, 1604.2769775390625, 896.0985717773438)
         buffer = ct.create_string_buffer(b"HEAD" + XYZ.pack(*initial) + b"TAIL", 20)
@@ -477,7 +831,8 @@ class PunchwarpTests(unittest.TestCase):
             self.assertEqual(kind, PUNCHWARP)
             yield ct.c_void_p(-1), ct.addressof(buffer) + 4
 
-        with tempfile.TemporaryDirectory() as tmp, patch.object(game, "field", field):
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(game, "field", field),
+              patch.object(game, "armed_states", return_value={}), patch.object(game, "arm_punchwarp") as arm):
             path = Path(tmp) / "presets.sqlite3"
             gui = runpy.run_path(str(Path(__file__).with_name("Punchwarp Editor.pyw")))["PunchwarpEditor"]
             root = tk.Tk()
@@ -489,28 +844,28 @@ class PunchwarpTests(unittest.TestCase):
             editor.save_preset()
             root.update()
             self.assertEqual(Presets(path).all(), [("Cambridge", initial)])
+            self.assertEqual(editor.listing.item("cambridge", "values")[2:], ("-2135", "1604", "896"))
             editor.fields[0].set("13428.7861328125")
             editor.fields[1].set("943.00067138671875")
             editor.fields[2].set("2.7073252201080322")
-            editor.apply_fields()
             expected = (13428.7861328125, 943.00067138671875, 2.7073252201080322)
-            self.assertEqual(game.read(), expected)
             editor.new_button.invoke()
             editor.destination.set("Railroad HQ")
             editor.save_preset()
             root.update()
             editor.fields[0].set("0")
-            editor.apply_selected()
-            self.assertEqual(game.read(), expected)
+            self.assertEqual(game.read(), initial)
+            arm.assert_not_called()
+            editor.arm_button.invoke()
+            arm.assert_called_once_with(expected, delay_ms=DEFAULT_WARP_DELAY_MS)
+            self.assertEqual(editor.listing.item("railroad hq", "values")[2:], ("13429", "943", "3"))
+            self.assertEqual(XYZ.pack(*(float(v.get()) for v in editor.fields)), XYZ.pack(*expected))
             # Selecting and naming a preset never writes to the game.
             editor.listing.selection_set("cambridge")
             root.update()
-            self.assertEqual(game.read(), expected)
-            editor.apply_selected()
             self.assertEqual(buffer.raw, b"HEAD" + XYZ.pack(*initial) + b"TAIL")
             for invalid in ("", "NaN", "-inf", "1e80"):
                 editor.fields[0].set(invalid)
-                editor.apply_fields()
                 editor.save_preset()
                 self.assertEqual(buffer.raw, b"HEAD" + XYZ.pack(*initial) + b"TAIL")
                 self.assertEqual(Presets(path).all(), [("Cambridge", initial), ("Railroad HQ", expected)])

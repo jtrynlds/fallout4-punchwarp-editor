@@ -15,13 +15,21 @@ from typing import NamedTuple
 XYZ = struct.Struct("<3f")
 # PlayerCoverData begins with coverLocation followed directly by peekLocation.
 COVER_POINTS_SIZE = 2 * XYZ.size
+COVER_TIMER_OFFSET = COVER_POINTS_SIZE  # PlayerCoverData.peekTimer
+COVER_TIMER_IDLE = bytes.fromhex("ffff7fff")  # -FLT_MAX after consuming a slide
+COVER_STATE_OFFSET = 0x24  # PlayerCoverData.peekState, after the three timers
+COVER_IDLE = struct.pack("<i", 0)
+COVER_ADS_READY = struct.pack("<i", 3)
 EMPTY_DESTINATION = bytes.fromhex("ffff7f7f") * 3
+PUNCHWARP_FLAG_DISTANCE = 216  # bytes before destination X on both supported builds
 AXES = ("X", "Y", "Z")
 GENERAL_ROUTE = 1
 PUNCHWARP = "punchwarp"
 COVERSLIDE = "coverslide"
 DESTINATION_TYPES = (PUNCHWARP, COVERSLIDE)
 BUNDLED_PRESETS = Path(__file__).with_name("route-presets.json")
+DEFAULT_WARP_DELAY_MS = 750
+MAX_WARP_DELAY_MS = 1500
 
 
 class Locations(NamedTuple):
@@ -69,20 +77,47 @@ class CoverLayout(NamedTuple):
     player_pointer_rva: int
     player_vtable_rva: int
     destination_offset: int
+    legacy_timer: bool = False
+
+
+class CoverSetup(NamedTuple):
+    points: bytes
+    timer: bytes
+    state: bytes
+
+    def armed(self, layout):
+        if self.state not in (COVER_IDLE, COVER_ADS_READY):
+            return None
+        if layout.legacy_timer and self.timer != COVER_TIMER_IDLE:
+            seconds, = struct.unpack("<f", self.timer)
+            return True if math.isfinite(seconds) and seconds >= 0 else None
+        return self.state == COVER_ADS_READY
 
 
 class GameBuild(NamedTuple):
     version: str
     coordinate_rva: int
     cover: CoverLayout | None = None
+    pathing_vtable_rva: int | None = None
+    # Accumulated melee path time and its timeout, in seconds.
+    path_timer: tuple[int, int] | None = None
 
 
 # The PE timestamp and image size identify the layout of Fallout4.exe.
 BUILDS = {
-    (0x563B8BA7, 0x07E72000): GameBuild("1.1.30.0", 0x07054608, CoverLayout(0x06F1BC80, 0x038A80C8, 0x630)),
-    (0x57A0FCD7, 0x06C52000): GameBuild("1.7.9.0", 0x0597BCF8, CoverLayout(0x0587C0A8, 0x02C4D608, 0x698)),
+    (0x563B8BA7, 0x07E72000): GameBuild("1.1.30.0", 0x07054608, CoverLayout(0x06F1BC80, 0x038A80C8, 0x630, legacy_timer=True),
+                                         0x0385B448, (0x044ED0EC, 0x044ED170)),
+    (0x57A0FCD7, 0x06C52000): GameBuild("1.7.9.0", 0x0597BCF8, CoverLayout(0x0587C0A8, 0x02C4D608, 0x698),
+                                         0x02C0A6F8, (0x0365F22C, 0x0365F2C8)),
 }
 SUPPORTED_VERSIONS = " or ".join(build.version for build in BUILDS.values())
+
+
+def warp_delay_ms(value):
+    text = str(value).strip()
+    if not re.fullmatch(r"[0-9]{1,4}", text) or int(text) > MAX_WARP_DELAY_MS:
+        raise ValueError(f"Enter a warp delay in whole milliseconds from 0 to {MAX_WARP_DELAY_MS}.")
+    return int(text)
 
 
 def coordinates(values, kind=PUNCHWARP):
@@ -101,6 +136,13 @@ def coordinates(values, kind=PUNCHWARP):
     if XYZ.pack(*result) == EMPTY_DESTINATION:
         raise ValueError(f"Those values represent an empty {kind} destination.")
     return tuple(result)
+
+
+def relocated_cover_points(xyz, pair):
+    cover = coordinates(XYZ.unpack_from(pair), COVERSLIDE)
+    peek = coordinates(XYZ.unpack_from(pair, XYZ.size), COVERSLIDE)
+    new_peek = coordinates([dest + (p - c) for dest, p, c in zip(xyz, peek, cover)], COVERSLIDE)
+    return XYZ.pack(*xyz) + XYZ.pack(*new_peek)
 
 
 class Presets:
@@ -274,6 +316,22 @@ class Presets:
 
     def all(self, route=GENERAL_ROUTE):
         return [(pair.label, xyz) for pair, xyz in self.entries(route)]
+
+    def load_warp_delay(self):
+        with self.database() as db:
+            exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='editor_preferences'").fetchone()
+            if exists:
+                row = db.execute("SELECT value FROM editor_preferences WHERE key='warp_delay_ms'").fetchone()
+                if row:
+                    return warp_delay_ms(row[0])
+        return DEFAULT_WARP_DELAY_MS
+
+    def save_warp_delay(self, value):
+        delay = warp_delay_ms(value)
+        with self.database(write=True) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS editor_preferences (key TEXT PRIMARY KEY, value INTEGER NOT NULL)")
+            db.execute("INSERT INTO editor_preferences VALUES ('warp_delay_ms', ?) "
+                       "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (delay,))
 
     def entries(self, route=GENERAL_ROUTE):
         with self.database() as db:
@@ -497,7 +555,7 @@ class Fallout4:
         return player + layout.destination_offset
 
     @contextmanager
-    def field(self, kind=PUNCHWARP, *, write=False):
+    def session(self, *, write=False):
         rights = 0x0400 | 0x0010  # PROCESS_QUERY_INFORMATION | PROCESS_VM_READ
         if write:
             rights |= 0x0008 | 0x0020  # PROCESS_VM_OPERATION | PROCESS_VM_WRITE
@@ -513,9 +571,107 @@ class Fallout4:
                 raise OSError("The game is still starting. Try reading again after it loads.")
             build = check_image(self.read_bytes(process, module.value, 4096))
             self.display_name = f"Fallout 4 {build.version}"
-            yield process, self.destination_address(process, module.value, build, kind)
+            yield process, module.value, build
         finally:
             self.close(process)
+
+    @contextmanager
+    def field(self, kind=PUNCHWARP, *, write=False):
+        with self.session(write=write) as (process, base, build):
+            yield process, self.destination_address(process, base, build, kind)
+
+    def write_verified(self, process, address, data):
+        written = ct.c_size_t()
+        if not self.write_memory(process, address, ct.create_string_buffer(data), len(data), ct.byref(written)):
+            raise ct.WinError(ct.get_last_error())
+        if written.value != len(data) or self.read_bytes(process, address, len(data)) != data:
+            raise OSError("Fallout 4 did not retain the requested change. Check the game state.")
+
+    def punchwarp_block(self, process, base, build):
+        if build.pathing_vtable_rva is None:
+            raise ValueError(f"Punchwarp setup controls have not been verified on {build.version}.")
+        flag = base + build.coordinate_rva - PUNCHWARP_FLAG_DISTANCE
+        size = PUNCHWARP_FLAG_DISTANCE + XYZ.size
+        self.writable_region(process, flag, size, 0x1000000, base)
+        return self.read_bytes(process, flag, size)
+
+    def idle_punchwarp_state(self, process, base, build, *, require_path):
+        state = self.punchwarp_block(process, base, build)
+        active, = struct.unpack_from("<I", state)
+        cooldown, phase = struct.unpack_from("<ff", state, PUNCHWARP_FLAG_DISTANCE - 92)
+        if active not in (0, 1) or (cooldown, phase) != (0.0, -1.0):
+            raise ValueError("Finish the VATS attack and leave VATS before changing a punchwarp.")
+        request, count = struct.unpack_from("<QI", state, PUNCHWARP_FLAG_DISTANCE - 16)
+        if request:
+            if count != 1:
+                raise ValueError("The melee path is busy. Leave VATS and retry.")
+            self.writable_region(process, request, 12, 0x20000)
+            vtable, refs = struct.unpack("<QI", self.read_bytes(process, request, 12))
+            if refs != 1 or vtable != base + build.pathing_vtable_rva:
+                raise ValueError("The melee path is busy or has changed. Leave VATS and retry.")
+        elif require_path or active:
+            raise ValueError("Fallout 4 has no retained melee path. Make a blocked melee VATS attempt, leave VATS, then retry.")
+        return request, active, state[-XYZ.size:]
+
+    def arm_punchwarp(self, values, *, delay_ms=None):
+        xyz = coordinates(values)
+        data = XYZ.pack(*xyz)
+        if delay_ms is not None:
+            delay_ms = warp_delay_ms(delay_ms)
+        with self.session(write=True) as (process, base, build):
+            dest = base + build.coordinate_rva
+            flag = dest - PUNCHWARP_FLAG_DISTANCE
+
+            def ready_state():
+                return self.idle_punchwarp_state(process, base, build, require_path=True)[:2]
+
+            before = ready_state()
+            if delay_ms is not None:
+                if build.path_timer is None:
+                    raise ValueError(f"Custom warp timing has not been verified on {build.version}.")
+                elapsed_rva, timeout_rva = build.path_timer
+                elapsed = base + elapsed_rva
+                self.writable_region(process, elapsed, 4, 0x1000000, base)
+                limit, = struct.unpack("<f", self.read_bytes(process, base + timeout_rva, 4))
+                if not math.isfinite(limit) or limit <= 0:
+                    raise ValueError("The game's melee path timeout is unavailable.")
+                # VATS adds frame time to this counter after commit. It releases
+                # the pending warp when the counter reaches the engine timeout.
+                seed = struct.pack("<f", limit - delay_ms / 1000)
+            self.write_verified(process, dest, data)
+            if ready_state() != before:
+                raise OSError("The VATS setup changed while setting the destination. Leave VATS and retry.")
+            if delay_ms is not None:
+                self.write_verified(process, elapsed, seed)
+                if ready_state() != before:
+                    raise OSError("VATS changed while setting the warp delay. Leave VATS and retry.")
+            # Publish the active byte last, after the complete XYZ is in place.
+            if not before[1]:
+                self.write_verified(process, flag, b"\x01")
+            if ready_state() != (before[0], 1) or self.read_bytes(process, dest, XYZ.size) != data:
+                raise OSError("The game changed the punchwarp before it could be verified.")
+        return xyz
+
+    def disarm_punchwarp(self):
+        with self.session(write=True) as (process, base, build):
+            dest = base + build.coordinate_rva
+
+            def state():
+                return self.idle_punchwarp_state(process, base, build, require_path=False)
+
+            request, active, old_xyz = state()
+            if not active and old_xyz == EMPTY_DESTINATION:
+                return False
+            # Clear the active byte first so VATS cannot use an empty destination.
+            if active:
+                self.write_verified(process, dest - PUNCHWARP_FLAG_DISTANCE, b"\x00")
+            if old_xyz != EMPTY_DESTINATION:
+                if state() != (request, 0, old_xyz):
+                    raise OSError("The punchwarp changed during disarm. Leave VATS and retry.")
+                self.write_verified(process, dest, EMPTY_DESTINATION)
+            if state() != (request, 0, EMPTY_DESTINATION):
+                raise OSError("The game changed the punchwarp before disarm could be verified.")
+            return True
 
     def read(self, kind=PUNCHWARP):
         with self.field(kind) as (process, address):
@@ -530,14 +686,104 @@ class Fallout4:
         with self.field(kind, write=True) as (process, address):
             if kind == COVERSLIDE:
                 pair = self.read_bytes(process, address, COVER_POINTS_SIZE)
-                cover = coordinates(XYZ.unpack_from(pair), kind)
-                peek = coordinates(XYZ.unpack_from(pair, XYZ.size), kind)
-                # Preserve the armed wall's peek offset at the new destination.
-                new_peek = coordinates([dest + (p - c) for dest, p, c in zip(xyz, peek, cover)], kind)
-                data += XYZ.pack(*new_peek)
-            written = ct.c_size_t()
-            if not self.write_memory(process, address, ct.create_string_buffer(data), len(data), ct.byref(written)):
-                raise ct.WinError(ct.get_last_error())
-            if written.value != len(data) or self.read_bytes(process, address, len(data)) != data:
-                raise OSError("The game did not retain the requested coordinates. Read them again.")
+                data = relocated_cover_points(xyz, pair)
+            self.write_verified(process, address, data)
+        return xyz
+
+    def cover_address(self, process, base, build):
+        address = self.destination_address(process, base, build, COVERSLIDE)
+        self.writable_region(process, address, COVER_STATE_OFFSET + len(COVER_IDLE), 0x20000)
+        return address
+
+    def cover_setup(self, process, base, build, address):
+        if self.destination_address(process, base, build, COVERSLIDE) != address:
+            raise OSError("The loaded player changed. Pause and retry.")
+        block = self.read_bytes(process, address, COVER_STATE_OFFSET + len(COVER_IDLE))
+        return CoverSetup(block[:COVER_POINTS_SIZE], block[COVER_TIMER_OFFSET:COVER_TIMER_OFFSET + 4],
+                          block[COVER_STATE_OFFSET:])
+
+    def armed_states(self):
+        """Sample both moves through one read-only session. None means indeterminate."""
+        with self.session() as (process, base, build):
+            try:
+                state = self.punchwarp_block(process, base, build)
+                active, = struct.unpack_from("<I", state)
+                punch = None
+                if active == 0:
+                    punch = False
+                elif active == 1:
+                    # VATS may be busy. Reading a retained path only needs its
+                    # identity, whereas changing it requires an idle request.
+                    request, = struct.unpack_from("<Q", state, PUNCHWARP_FLAG_DISTANCE - 16)
+                    coordinates(XYZ.unpack(state[-XYZ.size:]), PUNCHWARP)
+                    if request:
+                        self.writable_region(process, request, 8, 0x20000)
+                        vtable, = struct.unpack("<Q", self.read_bytes(process, request, 8))
+                        if vtable == base + build.pathing_vtable_rva:
+                            punch = True
+            except (OSError, ValueError):
+                punch = None
+            try:
+                address = self.cover_address(process, base, build)
+                slide = self.cover_setup(process, base, build, address).armed(build.cover)
+            except (OSError, ValueError):
+                slide = None
+        return {PUNCHWARP: punch, COVERSLIDE: slide}
+
+    def disarm_coverslide(self):
+        with self.session(write=True) as (process, base, build):
+            address = self.cover_address(process, base, build)
+
+            def current():
+                return self.cover_setup(process, base, build, address)
+
+            setup = current()
+            armed = setup.armed(build.cover)
+            if armed is None:
+                raise ValueError("Release aim, move clear of cover and pause before disarming a coverslide.")
+            if not armed:
+                return False
+            if current() != setup:
+                raise OSError("The coverslide changed during disarm. Pause and retry.")
+            if build.cover.legacy_timer and setup.timer != COVER_TIMER_IDLE:
+                self.write_verified(process, address + COVER_TIMER_OFFSET, COVER_TIMER_IDLE)
+                setup = setup._replace(timer=COVER_TIMER_IDLE)
+            if setup.state == COVER_ADS_READY:
+                if current() != setup:
+                    raise OSError("The coverslide changed during disarm. Pause and retry.")
+                self.write_verified(process, address + COVER_STATE_OFFSET, COVER_IDLE)
+                setup = setup._replace(state=COVER_IDLE)
+            if current() != setup:
+                raise OSError("Fallout 4 changed the coverslide before disarm could be verified.")
+        return True
+
+    def arm_coverslide(self, values):
+        xyz = coordinates(values, COVERSLIDE)
+        with self.session(write=True) as (process, base, build):
+            address = self.cover_address(process, base, build)
+            state_address = address + COVER_STATE_OFFSET
+
+            def current_setup():
+                setup = self.cover_setup(process, base, build, address)
+                return setup.points, setup.state
+
+            old_pair, state = current_setup()
+            if state == COVER_IDLE:
+                # Idle points can still belong to a consumed slide. Start both
+                # phases at the preset, independent of the last wall.
+                pair = XYZ.pack(*xyz) * 2
+            elif state == COVER_ADS_READY:
+                pair = relocated_cover_points(xyz, old_pair)
+            else:
+                raise ValueError("Release aim, move clear of cover and pause before arming a coverslide.")
+            if current_setup() != (old_pair, state):
+                raise OSError("The cover setup changed. Pause and arm the coverslide again.")
+            if pair != old_pair:
+                self.write_verified(process, address, pair)
+            if state == COVER_IDLE:
+                if current_setup() != (pair, COVER_IDLE):
+                    raise OSError("The cover setup changed before arming. Pause and retry.")
+                self.write_verified(process, state_address, COVER_ADS_READY)
+            if current_setup() != (pair, COVER_ADS_READY):
+                raise OSError("Fallout 4 did not retain the armed coverslide. Pause and retry.")
         return xyz
