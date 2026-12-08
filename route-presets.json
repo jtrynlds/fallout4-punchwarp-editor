@@ -5,7 +5,7 @@
     "punchwarp": [
       {
         "setup": "Vault 111 Radroach",
-        "destination": "",
+        "destination": "Cambridge",
         "xyz": [
           -3373.390625,
           -145.83795166015625,
@@ -113,6 +113,12 @@
           640.0000610351562
         ]
       }
+    ],
+    "loadwarp": [
+      "0012F822",
+      "0017E1C6",
+      "0015A1CB",
+      "001537AB"
     ]
   },
   {
@@ -121,7 +127,7 @@
     "punchwarp": [
       {
         "setup": "Vault 111 Radroach",
-        "destination": "",
+        "destination": "Cambridge",
         "xyz": [
           -3373.390625,
           -145.83795166015625,
@@ -210,6 +216,13 @@
         ]
       }
     ],
-    "coverslide": []
+    "coverslide": [],
+    "loadwarp": [
+      "0012F822",
+      "001537AB",
+      "0017E1C6",
+      "000013FD",
+      "000B9C6D"
+    ]
   }
 ]

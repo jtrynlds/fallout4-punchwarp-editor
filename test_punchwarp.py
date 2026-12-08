@@ -270,11 +270,15 @@ class PunchwarpTests(unittest.TestCase):
 
     def test_release_library_starts_in_route_order_and_merges_without_overwrites(self):
         routes = json.loads(BUNDLED_PRESETS.read_text(encoding="utf-8"))
+        self.assertEqual({route["name"] for route in routes}, {"Any% Beginner", "Any% Negative Stacking"})
+        self.assertEqual(len(routes), 2)
         self.assertTrue(any(route["punchwarp"] or route["coverslide"] for route in routes))
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, LOCALAPPDATA=tmp):
             library = Presets()
             self.assertEqual(list(library.routes().items()), [(r["id"], r["name"]) for r in routes])
             for route in routes:
+                self.assertTrue(route["loadwarp"])
+                self.assertEqual(library.loadwarps(route["id"]), route["loadwarp"])
                 for kind in (PUNCHWARP, COVERSLIDE):
                     view = Presets(kind=kind)
                     expected = [(Locations(p["setup"], p["destination"]), tuple(p["xyz"])) for p in route[kind]]

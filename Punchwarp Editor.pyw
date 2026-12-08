@@ -4,6 +4,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, simpledialog, ttk
 
+from loadwarp_gui import LoadwarpTab
 from punchwarp import (AXES, COVERSLIDE, DEFAULT_WARP_DELAY_MS, DESTINATION_TYPES, GENERAL_ROUTE, PUNCHWARP,
                        Fallout4, Locations, Presets, warp_delay_ms)
 
@@ -46,6 +47,7 @@ class PunchwarpEditor:
         self.game_factory = game
         self._game = None
         self.poll_id = None
+        self.loadwarps = None
         self.rows = {}
         self.route = None
         self.route_names = {}
@@ -84,6 +86,9 @@ class PunchwarpEditor:
                                      variable=self.kind, command=self.change_kind)
             button.pack(side="left", padx=(0, 12))
             self.mode_buttons[kind] = button
+        self.mode_buttons["loadwarp"] = ttk.Radiobutton(modes, text="Loadwarp", value="loadwarp",
+                                                       variable=self.kind, command=self.change_kind)
+        self.mode_buttons["loadwarp"].pack(side="left", padx=(0, 12))
         ttk.Label(modes, textvariable=self.setup_hint).pack(side="left")
         coords = ttk.LabelFrame(body, text=f"{self.presets.kind.capitalize()} destination", padding=10)
         self.coordinate_frame = coords
@@ -161,6 +166,8 @@ class PunchwarpEditor:
         self.delete_button = ttk.Button(buttons, text="Delete preset", command=self.delete_preset)
         self.delete_button.pack(side="left")
         ttk.Label(body, textvariable=self.status, wraplength=500).grid(row=6, column=0, sticky="w", pady=(9, 0))
+        self.body = body
+        self.coordinate_widgets = (coords, naming)
         self.update_mode_controls()
         self.select_preset()
         if self.refresh_routes(GENERAL_ROUTE):
@@ -199,6 +206,30 @@ class PunchwarpEditor:
 
     def change_kind(self):
         kind = self.kind.get()
+        if kind == "loadwarp":
+            for widget in self.coordinate_widgets:
+                widget.grid_remove()
+            if self.loadwarps is None:
+                self.loadwarps = LoadwarpTab(self.body, self)
+            self.loadwarps.grid(row=1, rowspan=2, column=0, sticky="ew")
+            self.setup_hint.set("")
+            self.loadwarps.scope.set("route")
+            self.loadwarps.refresh()
+            self.duplicate_button.pack_forget()
+            self.delete_button.configure(text="Remove from route")
+            self.status.set("Trigger loadwarp reloads your active quicksave. Unsaved progress is lost.")
+            return
+        if self.loadwarps is not None and self.loadwarps.winfo_manager():
+            self.loadwarps.cancel()
+            self.loadwarps.grid_remove()
+            for widget in self.coordinate_widgets:
+                widget.grid()
+            self.duplicate_button.pack(side="left", before=self.copy_button, padx=(0, 6))
+            self.delete_button.configure(text="Delete preset")
+            self.status.set("")
+            self.update_mode_controls()
+            if kind == self.presets.kind:
+                self.refresh()
         if kind == self.presets.kind:
             return
         self.presets = Presets(self.presets.path, kind)
@@ -229,16 +260,21 @@ class PunchwarpEditor:
         table.columnconfigure(0, weight=1)
         listing = ttk.Treeview(table, columns=("Setup location", "Destination", *AXES), show="headings",
                                selectmode="browse", height=7)
-        for column in listing["columns"]:
-            anchor = "e" if column in AXES else "w"
-            listing.heading(column, text=column, anchor=anchor)
-            listing.column(column, anchor=anchor, width=190 if column not in AXES else 95, minwidth=55)
+        self.coordinate_columns(listing)
         listing.grid(row=0, column=0, sticky="nsew")
         scrollbar = ttk.Scrollbar(table, orient="vertical", command=listing.yview)
         scrollbar.grid(row=0, column=1, sticky="ns")
         listing.configure(yscrollcommand=scrollbar.set)
         listing.bind("<<TreeviewSelect>>", self.select_preset)
         self.tables[route] = listing
+
+    @staticmethod
+    def coordinate_columns(listing):
+        listing.configure(columns=("Setup location", "Destination", *AXES))
+        for column in listing["columns"]:
+            anchor = "e" if column in AXES else "w"
+            listing.heading(column, text=column, anchor=anchor)
+            listing.column(column, anchor=anchor, width=190 if column not in AXES else 95, minwidth=55)
 
     def refresh_routes(self, active):
         try:
@@ -261,6 +297,8 @@ class PunchwarpEditor:
                 self.tabs.insert(index, page)
         if active == self.route and active in routes:
             self.update_route_controls()
+            if self.kind.get() == "loadwarp":
+                self.loadwarps.selection_changed()
             return True
         return self.open_route(active if active in routes else GENERAL_ROUTE)
 
@@ -322,6 +360,15 @@ class PunchwarpEditor:
         self.refresh_routes(self.route)
 
     def shift_preset(self, step):
+        if self.kind.get() == "loadwarp":
+            source = self.loadwarps.saved_selection()
+            if source:
+                try:
+                    self.presets.reorder(self.route, step, loadwarp=source)
+                    self.refresh(source)
+                except (OSError, ValueError, sqlite3.Error) as error:
+                    self.status.set(str(error))
+            return
         preset = self.selected()
         if preset:
             name, _ = preset
@@ -354,6 +401,9 @@ class PunchwarpEditor:
         self.refresh_routes(GENERAL_ROUTE)
 
     def move_preset(self, destination):
+        if self.kind.get() == "loadwarp":
+            self.transfer_loadwarp(destination, move=True)
+            return
         preset = self.selected()
         if preset is None:
             return
@@ -367,6 +417,10 @@ class PunchwarpEditor:
             self.status.set(f"Moved “{name.label}” to {self.route_names[destination]}.")
 
     def copy_preset(self, destination=None):
+        if self.kind.get() == "loadwarp":
+            if destination is not None:
+                self.transfer_loadwarp(destination, move=False)
+            return
         preset = self.selected()
         if preset is None:
             return
@@ -398,6 +452,15 @@ class PunchwarpEditor:
     def ask_copy_locations(self, title, initial):
         return CopyLocationsDialog(self.root, title, initial).result
 
+    def transfer_loadwarp(self, destination, *, move):
+        source = self.loadwarps.saved_selection()
+        if source:
+            try:
+                self.presets.transfer_loadwarp(self.route, source, destination, move=move)
+                self.open_route(destination, source)
+            except (OSError, ValueError, sqlite3.Error) as error:
+                self.status.set(str(error))
+
     def clear_labels(self):
         self.setup.set("")
         self.destination.set("")
@@ -415,6 +478,10 @@ class PunchwarpEditor:
         self.save_button.configure(text="Update preset" if chosen else "Save preset")
 
     def refresh(self, selected=None, *, keep_fields=False):
+        if self.kind.get() == "loadwarp":
+            return self.loadwarps.refresh(selected=selected)
+        if tuple(self.listing["columns"]) != ("Setup location", "Destination", *AXES):
+            self.coordinate_columns(self.listing)
         try:
             rows = self.presets.entries(self.route)
         except (OSError, sqlite3.Error) as error:
@@ -451,12 +518,16 @@ class PunchwarpEditor:
             field.set(text)
 
     def selected(self):
-        if self.route is None:
+        if self.route is None or self.kind.get() == "loadwarp":
             return None
         selection = self.listing.selection()
         return self.rows.get(selection[0]) if selection else None
 
     def select_preset(self, _event=None, *, keep_fields=False):
+        if self.kind.get() == "loadwarp":
+            if self.loadwarps is not None and self.route is not None:
+                self.loadwarps.selection_changed()
+            return
         preset = self.selected()
         for button in (self.coverslide_button, self.arm_button, self.delete_button, self.duplicate_button):
             button.state(["!disabled" if preset else "disabled"])
@@ -558,6 +629,12 @@ class PunchwarpEditor:
             self.status.set(f"Saved preset “{name.label}”.")
 
     def delete_preset(self):
+        if self.kind.get() == "loadwarp":
+            try:
+                self.loadwarps.remove_selected()
+            except (OSError, sqlite3.Error) as error:
+                self.status.set(str(error))
+            return
         preset = self.selected()
         if not preset:
             return

@@ -3,7 +3,7 @@ from PyInstaller.utils.win32.versioninfo import (
     FixedFileInfo, StringFileInfo, StringStruct, StringTable, VarFileInfo, VarStruct, VSVersionInfo,
 )
 
-version = (0, 2, 0, 0)
+version = (0, 3, 0, 0)
 product = 'Fallout 4 Warp Editor'
 exe_name = 'Fallout4-Punchwarp-Editor-Windows-x64'
 version_text = '.'.join(map(str, version[:3]))
@@ -28,7 +28,7 @@ a = Analysis(
     ['Punchwarp Editor.pyw'],
     pathex=[],
     binaries=[],
-    datas=[('route-presets.json', '.'), ('warp-editor.ico', '.')],
+    datas=[('route-presets.json', '.'), ('loadwarp-doors.json', '.'), ('warp-editor.ico', '.')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

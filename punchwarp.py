@@ -209,6 +209,12 @@ class Presets:
                     db.execute("UPDATE presets SET setup='' WHERE setup=destination")
                     db.execute("PRAGMA user_version = 5")
                     version = 5
+                if version == 5:
+                    # Additive table: older editors can still read and edit this preset library.
+                    db.execute("""CREATE TABLE IF NOT EXISTS route_loadwarps (
+                        route_id INTEGER NOT NULL REFERENCES routes(id),
+                        source TEXT NOT NULL, position INTEGER NOT NULL, PRIMARY KEY(route_id, source)
+                    )""")
                 if fresh:
                     self.load_bundle(db, fresh=True)
             if version != 5:
@@ -282,6 +288,8 @@ class Presets:
                         SELECT ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(MAX(position), 0) + 1 FROM presets WHERE route_id=? AND kind=?
                         ON CONFLICT(route_id, kind, key) DO NOTHING""",
                         (route_id, kind, pair.key, *pair, *xyz, route_id, kind)).rowcount
+            for source in route.get("loadwarp", []):
+                added_presets += Presets.append_loadwarp(db, route_id, source)
         return added_routes, added_presets
 
     def import_bundled(self):
@@ -317,21 +325,58 @@ class Presets:
     def all(self, route=GENERAL_ROUTE):
         return [(pair.label, xyz) for pair, xyz in self.entries(route)]
 
-    def load_warp_delay(self):
+    def loadwarps(self, route):
+        with self.database() as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='route_loadwarps'").fetchone():
+                return []
+            return [source for source, in db.execute(
+                "SELECT source FROM route_loadwarps WHERE route_id=? ORDER BY position, source", (route,))]
+
+    @staticmethod
+    def append_loadwarp(db, route, source):
+        if not isinstance(source, str) or len(source) != 8 or any(c not in "0123456789ABCDEF" for c in source):
+            raise ValueError("A loadwarp needs an eight-digit uppercase catalog reference.")
+        return db.execute("""INSERT INTO route_loadwarps (route_id, source, position)
+            SELECT ?, ?, COALESCE(MAX(position), 0) + 1 FROM route_loadwarps WHERE route_id=?
+            ON CONFLICT(route_id, source) DO NOTHING""", (route, source, route)).rowcount
+
+    def add_loadwarp(self, route, source):
+        with self.database(write=True) as db:
+            return bool(self.append_loadwarp(db, route, source))
+
+    def remove_loadwarp(self, route, source):
+        with self.database(write=True) as db:
+            db.execute("DELETE FROM route_loadwarps WHERE route_id=? AND source=?", (route, source))
+
+    def transfer_loadwarp(self, route, source, destination, *, move):
+        with self.database(write=True) as db:
+            if not db.execute("SELECT 1 FROM route_loadwarps WHERE route_id=? AND source=?", (route, source)).fetchone():
+                raise ValueError("The selected entrance is no longer in this route.")
+            if not self.append_loadwarp(db, destination, source):
+                raise ValueError("The destination route already contains this entrance.")
+            if move:
+                db.execute("DELETE FROM route_loadwarps WHERE route_id=? AND source=?", (route, source))
+
+    def load_preference(self, key, default):
         with self.database() as db:
             exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='editor_preferences'").fetchone()
             if exists:
-                row = db.execute("SELECT value FROM editor_preferences WHERE key='warp_delay_ms'").fetchone()
+                row = db.execute("SELECT value FROM editor_preferences WHERE key=?", (key,)).fetchone()
                 if row:
-                    return warp_delay_ms(row[0])
-        return DEFAULT_WARP_DELAY_MS
+                    return row[0]
+        return default
 
-    def save_warp_delay(self, value):
-        delay = warp_delay_ms(value)
+    def save_preference(self, key, value):
         with self.database(write=True) as db:
             db.execute("CREATE TABLE IF NOT EXISTS editor_preferences (key TEXT PRIMARY KEY, value INTEGER NOT NULL)")
-            db.execute("INSERT INTO editor_preferences VALUES ('warp_delay_ms', ?) "
-                       "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (delay,))
+            db.execute("INSERT INTO editor_preferences VALUES (?, ?) "
+                       "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+
+    def load_warp_delay(self):
+        return warp_delay_ms(self.load_preference("warp_delay_ms", DEFAULT_WARP_DELAY_MS))
+
+    def save_warp_delay(self, value):
+        self.save_preference("warp_delay_ms", warp_delay_ms(value))
 
     def entries(self, route=GENERAL_ROUTE):
         with self.database() as db:
@@ -406,12 +451,18 @@ class Presets:
                     raise ValueError(f"The destination route already has a preset named “{pair.label}”.")
                 raise ValueError("The selected preset no longer exists in this route.")
 
-    def reorder(self, route, step, *, preset=None):
+    def reorder(self, route, step, *, preset=None, loadwarp=None):
         """Swap a route, or a preset in that route, with its immediate neighbor."""
         if step not in (-1, 1):
             raise ValueError("Move one position at a time.")
         with self.database(write=True) as db:
-            if preset is None:
+            if loadwarp is not None:
+                positions = dict(db.execute("SELECT source, position FROM route_loadwarps WHERE route_id=? ORDER BY position, source",
+                                            (route,)))
+                key = loadwarp
+                update = "UPDATE route_loadwarps SET position=? WHERE source=? AND route_id=?"
+                scope = (route,)
+            elif preset is None:
                 positions = dict(db.execute("SELECT id, position FROM routes ORDER BY position, id"))
                 key = route
                 update = "UPDATE routes SET position=? WHERE id=?"
@@ -485,6 +536,13 @@ class Fallout4:
         self.query = bind("VirtualQueryEx", size, wt.HANDLE, ptr, ct.POINTER(MemoryRegion), size)
         self.read_memory = bind("ReadProcessMemory", wt.BOOL, wt.HANDLE, ptr, ptr, size, ct.POINTER(size))
         self.write_memory = bind("WriteProcessMemory", wt.BOOL, wt.HANDLE, ptr, ptr, size, ct.POINTER(size))
+        self.get_exit_code = bind("GetExitCodeProcess", wt.BOOL, wt.HANDLE, ct.POINTER(wt.DWORD))
+
+    def process_exit_code(self, process):
+        code = wt.DWORD()
+        if not self.get_exit_code(process, ct.byref(code)):
+            raise ct.WinError(ct.get_last_error())
+        return None if code.value == 259 else code.value  # STILL_ACTIVE
 
     def game_pid(self):
         snapshot = self.snapshot(0x02, 0)  # TH32CS_SNAPPROCESS
@@ -515,7 +573,7 @@ class Fallout4:
         if not self.read_memory(process, address, data, length, ct.byref(done)):
             raise ct.WinError(ct.get_last_error())
         if done.value != length:
-            raise OSError("Fallout 4 returned an incomplete read.")
+            raise ct.WinError(299)  # ERROR_PARTIAL_COPY
         return data.raw
 
     def writable_region(self, process, address, length, kind, allocation=None):
